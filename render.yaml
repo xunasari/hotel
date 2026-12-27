@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: grand-oasis-hotel-demo-api
+    runtime: node
+    plan: free
+    buildCommand: cd server && npm install && npm run build
+    startCommand: cd server && npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: AUTO_INIT_DB
+        value: "true"
+      - key: PGSSLMODE
+        value: require
+      - key: CORS_ORIGIN
+        value: "*"
+      - key: PG_POOL_MAX
+        value: "15"
+      - key: DATABASE_URL
+        sync: false
