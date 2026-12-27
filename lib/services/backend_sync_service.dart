@@ -18,6 +18,8 @@ enum SyncEventType {
   campaignCreated,
   campaignUpdated,
   campaignDeleted,
+  floorsUpdated,
+  pricingUpdated,
 }
 
 class SyncEvent {

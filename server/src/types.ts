@@ -6,6 +6,8 @@ export type WsEventType =
   | 'expense_updated'
   | 'campaign_updated'
   | 'audit_updated'
+  | 'floors_updated'
+  | 'pricing_updated'
   | 'bootstrap_synced';
 
 export interface WsMessage<T = unknown> {
@@ -36,6 +38,7 @@ export interface GuestDto {
   adultCount: number;
   notes?: string | null;
   depositAmount?: number | null;
+  quotedNightlyRate?: number | null;
 }
 
 export interface OrderItemDto {
@@ -202,4 +205,64 @@ export class ValidationError extends Error {
     super(message);
     this.name = 'ValidationError';
   }
+}
+
+export interface HotelFloorDto {
+  floorNumber: number;
+  label: string;
+  labelAr?: string | null;
+  isActive: boolean;
+  totalRooms?: number;
+  emptyRooms?: number;
+  occupiedRooms?: number;
+  reservedRooms?: number;
+  cleaningRooms?: number;
+}
+
+export interface BulkCreateRoomsInput {
+  floor: number;
+  prefix?: string;
+  startNumber: number;
+  endNumber: number;
+  padding?: number;
+  roomType: string;
+  bedCount: number;
+  nightlyRate?: number;
+  skipDuplicates?: boolean;
+}
+
+export interface BulkCreateRoomsResult {
+  floor: HotelFloorDto;
+  createdRooms: RoomDto[];
+  skippedRoomNumbers: string[];
+  protectedRoomNumbers: string[];
+}
+
+export interface RoomTypePricingDto {
+  roomType: string;
+  defaultRate: number;
+  defaultBedCount: number;
+  hasOverride: boolean;
+  updatedBy?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface ServicePricingItemDto {
+  id: string;
+  title: string;
+  titleAr?: string | null;
+  category: string;
+  defaultPrice: number;
+  iconCode: string;
+  isActive: boolean;
+  updatedBy?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface RoomTypePricingPreviewDto {
+  roomType: string;
+  unbookedCount: number;
+  protectedOccupiedCount: number;
+  protectedReservedCount: number;
+  totalCount: number;
 }

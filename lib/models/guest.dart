@@ -7,6 +7,7 @@ class Guest {
   final int adultCount;
   final String? notes;
   final double depositAmount;
+  final double? quotedNightlyRate;
 
   const Guest({
     required this.name,
@@ -17,6 +18,7 @@ class Guest {
     this.adultCount = 1,
     this.notes,
     this.depositAmount = 0.0,
+    this.quotedNightlyRate,
   });
 
   Guest copyWith({
@@ -28,6 +30,7 @@ class Guest {
     int? adultCount,
     String? notes,
     double? depositAmount,
+    double? quotedNightlyRate,
   }) {
     return Guest(
       name: name ?? this.name,
@@ -38,6 +41,7 @@ class Guest {
       adultCount: adultCount ?? this.adultCount,
       notes: notes ?? this.notes,
       depositAmount: depositAmount ?? this.depositAmount,
+      quotedNightlyRate: quotedNightlyRate ?? this.quotedNightlyRate,
     );
   }
 
@@ -51,6 +55,7 @@ class Guest {
       'adultCount': adultCount,
       'notes': notes,
       'depositAmount': depositAmount,
+      if (quotedNightlyRate != null) 'quotedNightlyRate': quotedNightlyRate,
     };
   }
 
@@ -68,6 +73,7 @@ class Guest {
       adultCount: (json['adultCount'] as num?)?.toInt() ?? 1,
       notes: json['notes'] as String?,
       depositAmount: (json['depositAmount'] as num?)?.toDouble() ?? 0.0,
+      quotedNightlyRate: (json['quotedNightlyRate'] as num?)?.toDouble(),
     );
   }
 }

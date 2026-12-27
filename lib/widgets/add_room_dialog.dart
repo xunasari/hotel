@@ -22,17 +22,24 @@ class _AddRoomDialogState extends State<AddRoomDialog> {
   int _floor = 1;
   RoomType _roomType = RoomType.single;
   bool _isSubmitting = false;
+  bool _rateManuallyEdited = false;
 
   @override
   void initState() {
     super.initState();
     final r = widget.roomToEdit;
+    final provider = Provider.of<HotelProvider>(context, listen: false);
+    final initialRate = r != null
+        ? r.nightlyRate
+        : provider.getDefaultRateForRoomType(_roomType);
     _roomNumberController = TextEditingController(text: r?.roomNumber ?? '');
-    _rateController = TextEditingController(text: r != null ? r.nightlyRate.toStringAsFixed(0) : '100');
+    _rateController = TextEditingController(text: initialRate.toStringAsFixed(0));
     if (r != null) {
       _bedCount = r.bedCount;
       _floor = r.floor;
       _roomType = r.type;
+    } else if (provider.availableFloors.isNotEmpty) {
+      _floor = provider.availableFloors.first;
     }
   }
 
@@ -45,10 +52,20 @@ class _AddRoomDialogState extends State<AddRoomDialog> {
 
   void _onRoomNumberChanged(String val) {
     if (widget.roomToEdit == null && val.isNotEmpty) {
-      final firstChar = int.tryParse(val[0]);
-      if (firstChar != null && firstChar >= 1 && firstChar <= 9) {
+      final provider = Provider.of<HotelProvider>(context, listen: false);
+      final numericOnly = int.tryParse(val.trim());
+      int? inferredFloor;
+      if (numericOnly != null && numericOnly >= 100) {
+        inferredFloor = numericOnly ~/ 100;
+      } else {
+        inferredFloor = int.tryParse(val[0]);
+      }
+      if (inferredFloor != null &&
+          inferredFloor >= 1 &&
+          inferredFloor <= 100 &&
+          provider.availableFloors.contains(inferredFloor)) {
         setState(() {
-          _floor = firstChar;
+          _floor = inferredFloor!;
         });
       }
     }
@@ -254,19 +271,29 @@ class _AddRoomDialogState extends State<AddRoomDialog> {
                             style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
                           ),
                           const SizedBox(height: 6),
-                          DropdownButtonFormField<int>(
-                            initialValue: _floor,
-                            decoration: const InputDecoration(
-                              prefixIcon: Icon(Icons.stairs_rounded, size: 20),
-                            ),
-                            items: [1, 2, 3, 4, 5, 6, 7, 8].map((f) {
-                              return DropdownMenuItem(
-                                value: f,
-                                child: Text('${loc.translate('floor')} $f'),
+                          Builder(
+                            builder: (context) {
+                              final provider = context.watch<HotelProvider>();
+                              final floorOptions = <int>{
+                                ...provider.availableFloors,
+                                _floor,
+                              }.toList()
+                                ..sort();
+                              return DropdownButtonFormField<int>(
+                                initialValue: _floor,
+                                decoration: const InputDecoration(
+                                  prefixIcon: Icon(Icons.stairs_rounded, size: 20),
+                                ),
+                                items: floorOptions.map((f) {
+                                  return DropdownMenuItem(
+                                    value: f,
+                                    child: Text('${loc.translate('floor')} $f'),
+                                  );
+                                }).toList(),
+                                onChanged: (val) {
+                                  if (val != null) setState(() => _floor = val);
+                                },
                               );
-                            }).toList(),
-                            onChanged: (val) {
-                              if (val != null) setState(() => _floor = val);
                             },
                           ),
                         ],
@@ -295,7 +322,16 @@ class _AddRoomDialogState extends State<AddRoomDialog> {
                     );
                   }).toList(),
                   onChanged: (val) {
-                    if (val != null) setState(() => _roomType = val);
+                    if (val != null) {
+                      setState(() {
+                        _roomType = val;
+                        if (widget.roomToEdit == null && !_rateManuallyEdited) {
+                          final pricing = context.read<HotelProvider>().getPricingForType(val);
+                          _bedCount = pricing.defaultBedCount;
+                          _rateController.text = pricing.defaultRate.toStringAsFixed(0);
+                        }
+                      });
+                    }
                   },
                 ),
 
@@ -309,6 +345,7 @@ class _AddRoomDialogState extends State<AddRoomDialog> {
                 const SizedBox(height: 6),
                 TextFormField(
                   controller: _rateController,
+                  onChanged: (_) => _rateManuallyEdited = true,
                   keyboardType: const TextInputType.numberWithOptions(decimal: true),
                   decoration: const InputDecoration(
                     prefixIcon: Icon(Icons.attach_money_rounded, size: 20),

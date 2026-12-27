@@ -154,5 +154,58 @@ export async function ensureLanSchema(pool: PoolLike): Promise<void> {
 
     ALTER TABLE expenses ADD COLUMN IF NOT EXISTS client_id VARCHAR(120) UNIQUE;
     ALTER TABLE global_campaigns ADD COLUMN IF NOT EXISTS client_id VARCHAR(120) UNIQUE;
+    ALTER TABLE reservations ADD COLUMN IF NOT EXISTS quoted_nightly_rate DECIMAL(10, 2);
+
+    ALTER TABLE rooms DROP CONSTRAINT IF EXISTS rooms_floor_check;
+    ALTER TABLE rooms ADD CONSTRAINT rooms_floor_check CHECK (floor >= 1);
+
+    CREATE TABLE IF NOT EXISTS hotel_floors (
+      floor_number INTEGER PRIMARY KEY CHECK (floor_number >= 1),
+      label VARCHAR(120) NOT NULL,
+      label_ar VARCHAR(120),
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS room_type_pricing (
+      room_type room_category_type PRIMARY KEY,
+      default_rate DECIMAL(10, 2) NOT NULL CHECK (default_rate > 0),
+      default_bed_count INTEGER NOT NULL DEFAULT 1 CHECK (default_bed_count >= 1),
+      has_override BOOLEAN NOT NULL DEFAULT FALSE,
+      updated_by VARCHAR(100),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS service_pricing_catalog (
+      service_id VARCHAR(120) PRIMARY KEY,
+      title VARCHAR(180) NOT NULL,
+      title_ar VARCHAR(180),
+      category order_category_type NOT NULL DEFAULT 'amenity',
+      default_price DECIMAL(10, 2) NOT NULL CHECK (default_price >= 0),
+      icon_code VARCHAR(60) NOT NULL DEFAULT 'service',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      updated_by VARCHAR(100),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    INSERT INTO hotel_floors (floor_number, label, label_ar)
+    VALUES (1, 'Floor 1', 'الطابق 1'), (2, 'Floor 2', 'الطابق 2'), (3, 'Floor 3', 'الطابق 3'), (4, 'Floor 4', 'الطابق 4')
+    ON CONFLICT (floor_number) DO NOTHING;
+
+    INSERT INTO hotel_floors (floor_number, label, label_ar)
+    SELECT DISTINCT floor, CONCAT('Floor ', floor), CONCAT('الطابق ', floor)
+    FROM rooms
+    WHERE floor >= 1
+    ON CONFLICT (floor_number) DO NOTHING;
+
+    INSERT INTO room_type_pricing (room_type, default_rate, default_bed_count, has_override)
+    VALUES
+      ('single', 85.00, 1, FALSE),
+      ('double_room', 110.00, 2, FALSE),
+      ('twin', 120.00, 2, FALSE),
+      ('suite', 180.00, 2, FALSE),
+      ('family_suite', 260.00, 3, FALSE),
+      ('royal_suite', 380.00, 3, FALSE)
+    ON CONFLICT (room_type) DO NOTHING;
   `);
 }

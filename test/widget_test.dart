@@ -23,10 +23,12 @@ import 'package:hotel/services/backend_sync_service.dart';
 import 'package:hotel/services/pdf_report_service.dart';
 import 'package:hotel/services/seed_data.dart';
 import 'package:hotel/widgets/auth_switch_user_dialog.dart';
+import 'package:hotel/widgets/bulk_add_rooms_dialog.dart';
 import 'package:hotel/widgets/campaign_editor_dialog.dart';
 import 'package:hotel/widgets/check_in_dialog.dart';
 import 'package:hotel/widgets/folio_detail_dialog.dart';
 import 'package:hotel/widgets/invoice_dialog.dart';
+import 'package:hotel/widgets/manage_floors_dialog.dart';
 import 'package:hotel/widgets/manager_adjustment_slider_dialog.dart';
 import 'package:hotel/widgets/manager_auth_dialog.dart';
 import 'package:hotel/widgets/pdf_report_export_dialog.dart';
@@ -34,6 +36,7 @@ import 'package:hotel/widgets/reserve_room_dialog.dart';
 import 'package:hotel/widgets/server_settings_dialog.dart';
 import 'package:hotel/widgets/user_profile_button.dart';
 import 'package:hotel/screens/executive_dashboard_screen.dart';
+import 'package:hotel/screens/pricing_management_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -2449,6 +2452,218 @@ void main() {
         find.textContaining('Settle Balance & Check Out (\$${activeFolio.balanceDue.toStringAsFixed(2)})'),
         findsOneWidget,
       );
+    });
+  });
+
+  group('Dynamic Floors, Bulk Rooms & Centralized Pricing Control Tests', () {
+    test('Supports expanding floors dynamically up to 22+ floors and protects non-empty floor deletion', () async {
+      final provider = HotelProvider(syncService: BackendSyncService()..setNetworkOnline(false));
+      addTearDown(provider.dispose);
+      while (provider.isLoading) {
+        await Future.delayed(const Duration(milliseconds: 10));
+      }
+
+      expect(provider.availableFloors, equals([1, 2, 3, 4]));
+
+      await provider.expandFloorsTo(22);
+      expect(provider.availableFloors.length, equals(22));
+      expect(provider.availableFloors.last, equals(22));
+
+      // Cannot delete Floor 1 because rooms exist on Floor 1
+      expect(await provider.deleteFloor(1), isFalse);
+
+      // Can delete empty Floor 22
+      expect(await provider.deleteFloor(22), isTrue);
+      expect(provider.availableFloors.contains(22), isFalse);
+    });
+
+    test('bulkCreateRooms validates duplicates and protects reserved rooms when skipDuplicates is enabled', () async {
+      final provider = HotelProvider(syncService: BackendSyncService()..setNetworkOnline(false));
+      addTearDown(provider.dispose);
+      while (provider.isLoading) {
+        await Future.delayed(const Duration(milliseconds: 10));
+      }
+
+      // Create reserved room 2101 on Floor 21 first
+      await provider.addRoom(
+        roomNumber: '2101',
+        floor: 21,
+        bedCount: 1,
+        type: RoomType.single,
+        nightlyRate: 85.0,
+      );
+      final r2101 = provider.getRoomByNumber('2101')!;
+      await provider.reserveRoom(
+        roomId: r2101.id,
+        guest: Guest(name: 'Reserved VIP', checkInDate: DateTime.now().add(const Duration(hours: 2))),
+      );
+
+      // Strict mode rejects duplicate range 2101..2105
+      final strictRes = await provider.bulkCreateRooms(
+        floor: 21,
+        startNumber: 2101,
+        endNumber: 2105,
+        roomType: RoomType.single,
+        bedCount: 1,
+        skipDuplicates: false,
+      );
+      expect(strictRes.success, isFalse);
+
+      // skipDuplicates: true skips reserved 2101 safely and creates 2102..2105
+      final skipRes = await provider.bulkCreateRooms(
+        floor: 21,
+        startNumber: 2101,
+        endNumber: 2105,
+        roomType: RoomType.single,
+        bedCount: 1,
+        skipDuplicates: true,
+      );
+      expect(skipRes.success, isTrue);
+      expect(skipRes.createdRooms.length, equals(4));
+      expect(skipRes.skippedRoomNumbers, equals(['2101']));
+      expect(skipRes.protectedRoomNumbers, equals(['2101']));
+      expect(provider.getRoomByNumber('2101')!.isReserved, isTrue);
+      expect(provider.getRoomByNumber('2105')!.floor, equals(21));
+    });
+
+    test('Centralized pricing updates future bookings by default, opts in for unbooked rooms, and preserves existing invoices', () async {
+      final provider = HotelProvider(syncService: BackendSyncService()..setNetworkOnline(false));
+      addTearDown(provider.dispose);
+      while (provider.isLoading) {
+        await Future.delayed(const Duration(milliseconds: 10));
+      }
+
+      // Capture an existing active single-room folio BEFORE price update (e.g., Room 108 on Floor 1)
+      final existingFolio = provider.getActiveFolioForRoom('108')!;
+      final originalSnapshotRate = existingFolio.nightlyRate;
+
+      final preview = provider.previewRoomTypePriceUpdate(RoomType.single);
+      expect(preview.unbookedCount, greaterThan(0));
+      expect(preview.protectedOccupiedCount, greaterThan(0));
+
+      // 1. Default update: applyToUnbookedRooms = false ($85 -> $60 for future/new bookings)
+      final emptySingle = provider.allRooms.firstWhere((r) => r.isEmpty && r.type == RoomType.single);
+      final originalCardRate = emptySingle.nightlyRate;
+
+      final defaultUpdate = await provider.updateRoomTypePricing(
+        roomType: RoomType.single,
+        newRate: 60.0,
+        applyToUnbookedRooms: false,
+      );
+      expect(defaultUpdate.success, isTrue);
+      expect(defaultUpdate.updatedRoomCount, equals(0));
+      // Unbooked room card unchanged unless opted in, historical folio unchanged
+      expect(provider.getRoomByNumber(emptySingle.roomNumber)!.nightlyRate, equals(originalCardRate));
+      expect(provider.getActiveFolioForRoom('108')!.nightlyRate, equals(originalSnapshotRate));
+
+      // Future check-in uses new centralized tariff ($60)
+      await provider.checkInGuest(
+        roomId: emptySingle.id,
+        guest: Guest(name: 'Future CheckIn', checkInDate: DateTime.now()),
+      );
+      expect(provider.getActiveFolioForRoom(emptySingle.roomNumber)!.nightlyRate, equals(60.0));
+
+      // 2. Opt-in update: applyToUnbookedRooms = true ($60 -> $55) updates unbooked singles only
+      final optInUpdate = await provider.updateRoomTypePricing(
+        roomType: RoomType.single,
+        newRate: 55.0,
+        applyToUnbookedRooms: true,
+      );
+      expect(optInUpdate.success, isTrue);
+      expect(optInUpdate.updatedRoomCount, greaterThan(0));
+      expect(provider.getActiveFolioForRoom('108')!.nightlyRate, equals(originalSnapshotRate));
+      expect(provider.getActiveFolioForRoom(emptySingle.roomNumber)!.nightlyRate, equals(60.0));
+
+      // 3. Add-on service price update affects new service catalog entries only
+      final shuttle = provider.serviceCatalog.firstWhere((s) => s.resolvedId == 'srv_airport_vip_transfer');
+      await provider.upsertServiceCatalogItem(shuttle.copyWith(defaultPrice: 40.0));
+      expect(
+        provider.serviceCatalog.firstWhere((s) => s.resolvedId == 'srv_airport_vip_transfer').defaultPrice,
+        equals(40.0),
+      );
+    });
+
+    testWidgets('ManageFloorsDialog, BulkAddRoomsDialog, and PricingManagementScreen render and function cleanly', (tester) async {
+      final provider = HotelProvider(syncService: BackendSyncService()..setNetworkOnline(false));
+      final authProvider = AuthProvider(enableDemoMode: true);
+      addTearDown(provider.dispose);
+      addTearDown(authProvider.dispose);
+      await tester.runAsync(() async {
+        while (provider.isLoading) {
+          await Future.delayed(const Duration(milliseconds: 10));
+        }
+      });
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: provider),
+            ChangeNotifierProvider.value(value: authProvider),
+          ],
+          child: const MaterialApp(
+            locale: Locale('en'),
+            supportedLocales: [Locale('en'), Locale('ar')],
+            localizationsDelegates: [
+              AppLocalizations.delegate,
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            home: PricingManagementScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Centralized Pricing'), findsOneWidget);
+      expect(find.text('Room Type Rates'), findsOneWidget);
+      expect(find.text('Add-On Services & Menu'), findsOneWidget);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: provider),
+            ChangeNotifierProvider.value(value: authProvider),
+          ],
+          child: const MaterialApp(
+            locale: Locale('en'),
+            supportedLocales: [Locale('en'), Locale('ar')],
+            localizationsDelegates: [
+              AppLocalizations.delegate,
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            home: Scaffold(body: BulkAddRoomsDialog()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Bulk Add Rooms'), findsAtLeastNWidgets(1));
+      expect(find.textContaining('Generation Preview: 501 .. 520 (20)'), findsOneWidget);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider.value(value: provider),
+            ChangeNotifierProvider.value(value: authProvider),
+          ],
+          child: const MaterialApp(
+            locale: Locale('en'),
+            supportedLocales: [Locale('en'), Locale('ar')],
+            localizationsDelegates: [
+              AppLocalizations.delegate,
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            home: Scaffold(body: ManageFloorsDialog()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Manage Floors'), findsOneWidget);
+      expect(find.text('Expand Hotel Floors'), findsOneWidget);
     });
   });
 }

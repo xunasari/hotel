@@ -54,7 +54,7 @@ END $$;
 CREATE TABLE IF NOT EXISTS rooms (
     room_number VARCHAR(10) PRIMARY KEY,
     client_id VARCHAR(120) UNIQUE,
-    floor INTEGER NOT NULL CHECK (floor >= 1 AND floor <= 10),
+    floor INTEGER NOT NULL CHECK (floor >= 1),
     bed_count INTEGER NOT NULL DEFAULT 1 CHECK (bed_count >= 1),
     room_type room_category_type NOT NULL DEFAULT 'single',
     nightly_rate DECIMAL(10, 2) NOT NULL DEFAULT 100.00 CHECK (nightly_rate >= 0),
@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS reservations (
     eta TIMESTAMPTZ NOT NULL,
     nights INTEGER NOT NULL DEFAULT 1 CHECK (nights >= 1),
     deposit_amount DECIMAL(10, 2) DEFAULT 0.00,
+    quoted_nightly_rate DECIMAL(10, 2),
     status VARCHAR(20) NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed', 'checked_in', 'cancelled', 'no_show')),
     special_requests TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -272,6 +273,38 @@ CREATE TABLE IF NOT EXISTS global_campaigns (
     CHECK (end_date >= start_date)
 );
 
+-- ------------------------------------------------------------------------------
+-- 11B. HOTEL FLOORS & CENTRALIZED PRICING TABLES
+-- ------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS hotel_floors (
+    floor_number INTEGER PRIMARY KEY CHECK (floor_number >= 1),
+    label VARCHAR(120) NOT NULL,
+    label_ar VARCHAR(120),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS room_type_pricing (
+    room_type room_category_type PRIMARY KEY,
+    default_rate DECIMAL(10, 2) NOT NULL CHECK (default_rate > 0),
+    default_bed_count INTEGER NOT NULL DEFAULT 1 CHECK (default_bed_count >= 1),
+    has_override BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_by VARCHAR(100),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS service_pricing_catalog (
+    service_id VARCHAR(120) PRIMARY KEY,
+    title VARCHAR(180) NOT NULL,
+    title_ar VARCHAR(180),
+    category order_category_type NOT NULL DEFAULT 'amenity',
+    default_price DECIMAL(10, 2) NOT NULL CHECK (default_price >= 0),
+    icon_code VARCHAR(60) NOT NULL DEFAULT 'service',
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_by VARCHAR(100),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Ensure LAN extension columns exist if upgrading an older database
 ALTER TABLE rooms ADD COLUMN IF NOT EXISTS client_id VARCHAR(120) UNIQUE;
 ALTER TABLE rooms ADD COLUMN IF NOT EXISTS guest_json JSONB;
@@ -304,6 +337,10 @@ ALTER TABLE accounting_audit ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NUL
 
 ALTER TABLE expenses ADD COLUMN IF NOT EXISTS client_id VARCHAR(120) UNIQUE;
 ALTER TABLE global_campaigns ADD COLUMN IF NOT EXISTS client_id VARCHAR(120) UNIQUE;
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS quoted_nightly_rate DECIMAL(10, 2);
+
+ALTER TABLE rooms DROP CONSTRAINT IF EXISTS rooms_floor_check;
+ALTER TABLE rooms ADD CONSTRAINT rooms_floor_check CHECK (floor >= 1);
 
 -- ------------------------------------------------------------------------------
 -- 12. INDEXES FOR LOW-LATENCY SEARCHES
@@ -359,7 +396,8 @@ BEGIN
         FOREACH tbl IN ARRAY ARRAY[
             'rooms', 'guests', 'reservations', 'folios',
             'service_orders', 'transportation_logs', 'accounting_audit',
-            'sync_queue', 'expenses', 'global_campaigns'
+            'sync_queue', 'expenses', 'global_campaigns',
+            'hotel_floors', 'room_type_pricing', 'service_pricing_catalog'
         ] LOOP
             EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
         END LOOP;
@@ -386,3 +424,21 @@ SELECT 'SH-2026-11-06-M', 'morning', 'CASHIER-01', 'Ahmad Al-Khafaji', 500.00, 4
 WHERE NOT EXISTS (
     SELECT 1 FROM accounting_audit WHERE shift_id = 'SH-2026-11-06-M'
 );
+
+INSERT INTO hotel_floors (floor_number, label, label_ar)
+VALUES
+    (1, 'Floor 1', 'الطابق 1'),
+    (2, 'Floor 2', 'الطابق 2'),
+    (3, 'Floor 3', 'الطابق 3'),
+    (4, 'Floor 4', 'الطابق 4')
+ON CONFLICT (floor_number) DO NOTHING;
+
+INSERT INTO room_type_pricing (room_type, default_rate, default_bed_count, has_override)
+VALUES
+    ('single', 85.00, 1, FALSE),
+    ('double_room', 110.00, 2, FALSE),
+    ('twin', 120.00, 2, FALSE),
+    ('suite', 180.00, 2, FALSE),
+    ('family_suite', 260.00, 3, FALSE),
+    ('royal_suite', 380.00, 3, FALSE)
+ON CONFLICT (room_type) DO NOTHING;

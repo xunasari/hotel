@@ -5,8 +5,11 @@ import '../models/app_user.dart';
 import '../providers/hotel_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/add_room_dialog.dart';
+import '../widgets/bulk_add_rooms_dialog.dart';
+import '../widgets/manage_floors_dialog.dart';
 import '../widgets/permission_guard.dart';
 import '../widgets/user_profile_button.dart';
+import 'pricing_management_screen.dart';
 
 class RoomManagementScreen extends StatefulWidget {
   const RoomManagementScreen({super.key});
@@ -93,6 +96,58 @@ class _RoomManagementScreenState extends State<RoomManagementScreen> {
             },
           ),
           const SizedBox(width: 8),
+          IconButton(
+            tooltip: loc.translate('manageFloors'),
+            icon: const Icon(Icons.layers_rounded),
+            onPressed: () async {
+              final canManage = await PermissionGuard.verifyOrPromptManager(
+                context,
+                permission: AppPermission.manageRooms,
+                actionTitle: loc.translate('manageFloors'),
+              );
+              if (canManage && context.mounted) {
+                showDialog(
+                  context: context,
+                  builder: (_) => const ManageFloorsDialog(),
+                );
+              }
+            },
+          ),
+          IconButton(
+            tooltip: loc.translate('centralizedPricing'),
+            icon: const Icon(Icons.price_change_rounded),
+            onPressed: () async {
+              final canPrice = await PermissionGuard.verifyOrPromptManager(
+                context,
+                permission: AppPermission.overrideSeasonalPricing,
+                actionTitle: loc.translate('centralizedPricing'),
+              );
+              if (canPrice && context.mounted) {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const PricingManagementScreen()),
+                );
+              }
+            },
+          ),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.playlist_add_rounded, size: 18),
+            label: Text(loc.translate('bulkAddRooms')),
+            onPressed: () async {
+              final canAdd = await PermissionGuard.verifyOrPromptManager(
+                context,
+                permission: AppPermission.manageRooms,
+                actionTitle: loc.translate('bulkAddRooms'),
+              );
+              if (canAdd && context.mounted) {
+                showDialog(
+                  context: context,
+                  builder: (_) => const BulkAddRoomsDialog(),
+                );
+              }
+            },
+          ),
+          const SizedBox(width: 8),
           ElevatedButton.icon(
             style: ElevatedButton.styleFrom(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -148,13 +203,15 @@ class _RoomManagementScreenState extends State<RoomManagementScreen> {
                   ),
                 ),
                 const SizedBox(width: 12),
-                // Floor Dropdown
+                // Floor Dropdown (dynamic floors)
                 DropdownButton<int?>(
-                  value: _floorFilter,
+                  value: (_floorFilter != null && !provider.availableFloors.contains(_floorFilter))
+                      ? null
+                      : _floorFilter,
                   hint: Text(loc.translate('allFloors')),
                   items: [
                     DropdownMenuItem(value: null, child: Text(loc.translate('allFloors'))),
-                    for (int f = 1; f <= 4; f++)
+                    for (final f in provider.availableFloors)
                       DropdownMenuItem(value: f, child: Text('${loc.translate('floor')} $f')),
                   ],
                   onChanged: (val) => setState(() => _floorFilter = val),

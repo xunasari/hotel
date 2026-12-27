@@ -137,8 +137,9 @@ class _AddOrderDialogState extends State<AddOrderDialog> with SingleTickerProvid
   Widget build(BuildContext context) {
     final loc = AppLocalizations.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final provider = context.watch<HotelProvider>();
 
-    final catalogItems = DefaultHotelMenu.items.where((item) {
+    final catalogItems = provider.activeServiceCatalog.where((item) {
       if (_catalogFilter != null && item.category != _catalogFilter) return false;
       return true;
     }).toList();

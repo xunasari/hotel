@@ -506,7 +506,7 @@ class _RestaurantKdsScreenState extends State<RestaurantKdsScreen>
     final occupiedRooms =
         hotelProvider.allRooms.where((r) => r.isOccupied).toList();
     final isArabic = localizations.isArabic;
-    final popularItems = DefaultHotelMenu.items;
+    final popularItems = hotelProvider.activeServiceCatalog;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(20),

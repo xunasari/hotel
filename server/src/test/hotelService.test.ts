@@ -8,8 +8,14 @@ import { ConflictError } from '../types';
 class MockClient implements DbClientLike {
   public queries: Array<{ text: string; params?: unknown[] }> = [];
   private roomRow: Record<string, unknown>;
+  public extraRooms: Array<Record<string, unknown>> = [];
   public reservationRows: Array<Record<string, unknown>> = [];
   public folioRows: Array<Record<string, unknown>> = [];
+  public floorRows: Array<Record<string, unknown>> = [];
+  public pricingRows: Array<Record<string, unknown>> = [
+    { room_type: 'single', default_rate: 85, default_bed_count: 1, has_override: false },
+  ];
+  public serviceRows: Array<Record<string, unknown>> = [];
 
   constructor(initialRoom: Record<string, unknown>) {
     this.roomRow = { ...initialRoom };
@@ -26,11 +32,139 @@ class MockClient implements DbClientLike {
       return { rows: [], rowCount: 0 } as unknown as QueryResult<R>;
     }
 
-    if (upper.includes('FROM ROOMS WHERE ROOM_NUMBER')) {
-      return { rows: [{ ...this.roomRow }], rowCount: 1 } as unknown as QueryResult<R>;
+    if (upper.includes('FROM HOTEL_FLOORS')) {
+      return { rows: this.floorRows.map((f) => ({ ...f })), rowCount: this.floorRows.length } as unknown as QueryResult<R>;
     }
 
-    if (upper.includes('FROM RESERVATIONS')) {
+    if (upper.startsWith('INSERT INTO HOTEL_FLOORS')) {
+      const fNum = Number(params?.[0]);
+      if (!this.floorRows.some((f) => Number(f.floor_number) === fNum)) {
+        this.floorRows.push({
+          floor_number: fNum,
+          label: params?.[1] ?? `Floor ${fNum}`,
+          label_ar: params?.[2] ?? `الطابق ${fNum}`,
+          is_active: true,
+          total_rooms: 0,
+          empty_rooms: 0,
+          occupied_rooms: 0,
+          reserved_rooms: 0,
+          cleaning_rooms: 0,
+        });
+      }
+      return { rows: [], rowCount: 1 } as unknown as QueryResult<R>;
+    }
+
+    if (upper.includes('FROM ROOM_TYPE_PRICING')) {
+      if (params && params[0]) {
+        const match = this.pricingRows.find((p) => p.room_type === params[0]);
+        return { rows: match ? [{ ...match }] : [], rowCount: match ? 1 : 0 } as unknown as QueryResult<R>;
+      }
+      return { rows: this.pricingRows.map((p) => ({ ...p })), rowCount: this.pricingRows.length } as unknown as QueryResult<R>;
+    }
+
+    if (upper.startsWith('INSERT INTO ROOM_TYPE_PRICING')) {
+      const rType = String(params?.[0]);
+      const nextRate = Number(params?.[1]);
+      let existing = this.pricingRows.find((p) => p.room_type === rType);
+      if (!existing) {
+        existing = {
+          room_type: rType,
+          default_rate: nextRate,
+          default_bed_count: Number(params?.[2] ?? 1),
+          has_override: true,
+          updated_by: params?.[3] ?? null,
+          updated_at: new Date().toISOString(),
+        };
+        this.pricingRows.push(existing);
+      } else {
+        existing.default_rate = nextRate;
+        existing.has_override = true;
+        existing.updated_by = params?.[3] ?? null;
+        existing.updated_at = new Date().toISOString();
+      }
+      return { rows: [{ ...existing }], rowCount: 1 } as unknown as QueryResult<R>;
+    }
+
+    if (upper.startsWith('INSERT INTO SERVICE_PRICING_CATALOG')) {
+      const row = {
+        service_id: params?.[0],
+        title: params?.[1],
+        title_ar: params?.[2] ?? null,
+        category: params?.[3] ?? 'amenity',
+        default_price: Number(params?.[4] ?? 0),
+        icon_code: params?.[5] ?? 'service',
+        is_active: params?.[6] !== false,
+        updated_by: params?.[7] ?? null,
+        updated_at: new Date().toISOString(),
+      };
+      this.serviceRows = this.serviceRows.filter((s) => s.service_id !== row.service_id);
+      this.serviceRows.push(row);
+      return { rows: [row], rowCount: 1 } as unknown as QueryResult<R>;
+    }
+
+    if (upper.includes('FROM SERVICE_PRICING_CATALOG')) {
+      return { rows: [...this.serviceRows], rowCount: this.serviceRows.length } as unknown as QueryResult<R>;
+    }
+
+    if (upper.includes('FROM ROOMS WHERE ROOM_NUMBER = ANY')) {
+      const list = Array.isArray(params?.[0]) ? (params[0] as string[]) : [];
+      const matches = this.extraRooms
+        .concat(this.roomRow.room_number ? [this.roomRow] : [])
+        .filter((r) => list.includes(String(r.room_number)));
+      return { rows: matches.map((r) => ({ ...r })), rowCount: matches.length } as unknown as QueryResult<R>;
+    }
+
+    if (upper.includes('FROM ROOMS WHERE ROOM_NUMBER')) {
+      const targetNum = params ? String(params[0]) : '';
+      const found =
+        this.extraRooms.find((r) => String(r.room_number) === targetNum) ?? this.roomRow;
+      return { rows: [{ ...found }], rowCount: 1 } as unknown as QueryResult<R>;
+    }
+
+    if (upper.includes('FROM ROOMS') && upper.includes('UNBOOKED_COUNT')) {
+      const pgType = String(params?.[0]);
+      const all = [this.roomRow, ...this.extraRooms].filter((r) => r.room_type === pgType);
+      const unbooked = all.filter((r) => r.status === 'available' || r.status === 'cleaning').length;
+      const occupied = all.filter((r) => r.status === 'occupied').length;
+      const reserved = all.filter((r) => r.status === 'reserved').length;
+      return {
+        rows: [{ unbooked_count: unbooked, occupied_count: occupied, reserved_count: reserved, total_count: all.length }],
+        rowCount: 1,
+      } as unknown as QueryResult<R>;
+    }
+
+    if (upper.includes('FROM ROOMS R') && upper.includes("R.STATUS IN ('OCCUPIED', 'RESERVED')")) {
+      const pgType = String(params?.[0]);
+      const all = [this.roomRow, ...this.extraRooms].filter(
+        (r) => r.room_type === pgType && (r.status === 'occupied' || r.status === 'reserved')
+      );
+      return { rows: [{ count: String(all.length) }], rowCount: 1 } as unknown as QueryResult<R>;
+    }
+
+    if (upper.startsWith('INSERT INTO ROOMS')) {
+      const inserted = {
+        client_id: params?.[0],
+        room_number: params?.[1],
+        floor: params?.[2],
+        bed_count: params?.[3],
+        room_type: params?.[4],
+        nightly_rate: params?.[5],
+        status: 'available',
+        guest_json: null,
+        orders_json: [],
+      };
+      this.extraRooms.push(inserted);
+      return { rows: [inserted], rowCount: 1 } as unknown as QueryResult<R>;
+    }
+
+    if (upper.startsWith('SELECT') && upper.includes('FROM RESERVATIONS')) {
+      if (Array.isArray(params?.[0])) {
+        const list = params[0] as string[];
+        const matches = this.reservationRows.filter(
+          (r) => list.includes(String(r.room_number)) && r.status === 'confirmed'
+        );
+        return { rows: matches.map((r) => ({ ...r })), rowCount: matches.length } as unknown as QueryResult<R>;
+      }
       const roomNum = params ? String(params[0]) : '';
       const matches = this.reservationRows.filter(
         (r) => r.room_number === roomNum && r.status === 'confirmed'
@@ -136,6 +270,21 @@ class MockClient implements DbClientLike {
     }
 
     if (upper.startsWith('UPDATE ROOMS')) {
+      if (upper.includes('SET NIGHTLY_RATE = $1')) {
+        const rate = Number(params?.[0]);
+        const pgType = String(params?.[1]);
+        const updated: Array<Record<string, unknown>> = [];
+        for (const r of [this.roomRow, ...this.extraRooms]) {
+          if (
+            r.room_type === pgType &&
+            (r.status === 'available' || r.status === 'cleaning' || r.status === 'maintenance')
+          ) {
+            r.nightly_rate = rate;
+            updated.push({ ...r });
+          }
+        }
+        return { rows: updated, rowCount: updated.length } as unknown as QueryResult<R>;
+      }
       if (upper.includes("SET STATUS = 'OCCUPIED'")) {
         this.roomRow.status = 'occupied';
         this.roomRow.guest_json = params ? JSON.parse(String(params[0])) : null;
@@ -412,4 +561,135 @@ test('buildPoolConfigFromEnv supports Supabase DATABASE_URL with SSL and preserv
   assert.equal(lanConfig.host, '127.0.0.1');
   assert.equal(lanConfig.port, 5433);
   assert.equal(lanConfig.ssl, undefined);
+});
+
+test('createOrExpandFloors supports 20+ floors and bulkCreateRooms validates duplicates & protects reserved rooms', async () => {
+  const pool = new MockPool({
+    client_id: 'room_2001',
+    room_number: '2001',
+    floor: 20,
+    bed_count: 1,
+    room_type: 'single',
+    nightly_rate: 85,
+    status: 'reserved',
+    guest_json: null,
+    orders_json: [],
+  });
+  const service = new HotelService(pool);
+
+  const floors = await service.createOrExpandFloors({ expandToFloor: 22 }, 'desktop-1');
+  assert.equal(floors.length, 22);
+  assert.equal(floors[21].floorNumber, 22);
+
+  // Strict duplicate rejection when 2001 already exists in range 2001..2003
+  await assert.rejects(
+    () =>
+      service.bulkCreateRooms({
+        floor: 20,
+        startNumber: 2001,
+        endNumber: 2003,
+        roomType: 'single',
+        bedCount: 1,
+        nightlyRate: 85,
+        skipDuplicates: false,
+      }),
+    (err: unknown) => err instanceof ConflictError && err.statusCode === 409
+  );
+
+  // With skipDuplicates: true -> skips reserved 2001 safely and creates 2002, 2003
+  const bulkRes = await service.bulkCreateRooms(
+    {
+      floor: 20,
+      startNumber: 2001,
+      endNumber: 2003,
+      roomType: 'single',
+      bedCount: 1,
+      nightlyRate: 85,
+      skipDuplicates: true,
+    },
+    'desktop-1'
+  );
+  assert.equal(bulkRes.createdRooms.length, 2);
+  assert.deepEqual(bulkRes.skippedRoomNumbers, ['2001']);
+  assert.deepEqual(bulkRes.protectedRoomNumbers, ['2001']);
+});
+
+test('centralized room type pricing updates future bookings by default and updates unbooked rooms only when opted in', async () => {
+  const pool = new MockPool({
+    client_id: 'room_101',
+    room_number: '101',
+    floor: 1,
+    bed_count: 1,
+    room_type: 'single',
+    nightly_rate: 85,
+    status: 'available',
+    guest_json: null,
+    orders_json: [],
+  });
+  pool.client.extraRooms.push({
+    client_id: 'room_103',
+    room_number: '103',
+    floor: 1,
+    bed_count: 1,
+    room_type: 'single',
+    nightly_rate: 85,
+    status: 'occupied',
+    guest_json: { name: 'Existing Stay', checkInDate: new Date().toISOString(), adultCount: 1 },
+    orders_json: [],
+  });
+  const service = new HotelService(pool);
+
+  const preview = await service.previewRoomTypePriceUpdate('single');
+  assert.equal(preview.unbookedCount, 1);
+  assert.equal(preview.protectedOccupiedCount, 1);
+
+  // 1. Default mode (applyToUnbookedRooms = false): future check-in gets $60 while existing room rate stays $85
+  const defaultRes = await service.updateRoomTypePrice('single', {
+    defaultRate: 60,
+    applyToUnbookedRooms: false,
+    updatedBy: 'GM',
+  });
+  assert.equal(defaultRes.pricing.defaultRate, 60);
+  assert.equal(defaultRes.updatedRoomCount, 0);
+  assert.equal(defaultRes.skippedProtectedCount, 1);
+
+  // New check-in on 101 snaps the new $60 rate onto its created Folio
+  const checkInRes = await service.checkInRoom('101', {
+    name: 'New Pilgrim',
+    checkInDate: new Date().toISOString(),
+    adultCount: 1,
+  });
+  assert.equal(checkInRes.folio.nightlyRate, 60);
+
+  // 2. Opt-in mode on an unbooked room (reset 101 to available) updates unbooked rooms ONLY (skips occupied 103)
+  pool.client.extraRooms[0].status = 'occupied'; // keep 103 occupied
+  pool.client.extraRooms.push({
+    client_id: 'room_105',
+    room_number: '105',
+    floor: 1,
+    bed_count: 1,
+    room_type: 'single',
+    nightly_rate: 85,
+    status: 'available',
+    guest_json: null,
+    orders_json: [],
+  });
+  const optInRes = await service.updateRoomTypePrice('single', {
+    defaultRate: 55,
+    applyToUnbookedRooms: true,
+    updatedBy: 'GM',
+  });
+  assert.equal(optInRes.updatedRoomCount, 1);
+  assert.equal(optInRes.updatedRooms[0].roomNumber, '105');
+  assert.equal(optInRes.updatedRooms[0].nightlyRate, 55);
+  assert.equal(pool.client.extraRooms[0].nightly_rate, 85); // occupied room untouched
+
+  const savedService = await service.upsertServicePrice({
+    id: 'srv_vip_shuttle',
+    title: 'Airport VIP Transfer',
+    category: 'service',
+    defaultPrice: 40,
+    isActive: true,
+  });
+  assert.equal(savedService.defaultPrice, 40);
 });

@@ -15,6 +15,7 @@ import '../widgets/server_settings_dialog.dart';
 import '../widgets/stat_card.dart';
 import '../widgets/user_profile_button.dart';
 import 'executive_dashboard_screen.dart';
+import 'pricing_management_screen.dart';
 import 'restaurant_kds_screen.dart';
 import 'room_detail_screen.dart';
 import 'room_management_screen.dart';
@@ -246,6 +247,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 Navigator.push(
                   context,
                   MaterialPageRoute(builder: (_) => const RoomManagementScreen()),
+                );
+              }
+            },
+          ),
+
+          // Centralized Pricing Screen Button (Guarded: Owner)
+          IconButton(
+            tooltip: loc.translate('centralizedPricing'),
+            icon: const Icon(Icons.price_change_outlined, size: 20),
+            onPressed: () async {
+              final canPrice = await PermissionGuard.verifyOrPromptManager(
+                context,
+                permission: AppPermission.overrideSeasonalPricing,
+                actionTitle: loc.translate('centralizedPricing'),
+              );
+              if (canPrice && context.mounted) {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const PricingManagementScreen()),
                 );
               }
             },

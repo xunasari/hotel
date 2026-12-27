@@ -51,7 +51,103 @@ export function createApiRouter(hotelService: HotelService): Router {
     })
   );
 
+  // Dynamic Floors Management
+  router.get(
+    '/floors',
+    asyncHandler(async (_req, res) => {
+      const floors = await hotelService.listFloors();
+      res.json(floors);
+    })
+  );
+
+  router.post(
+    '/floors',
+    asyncHandler(async (req, res) => {
+      const floors = await hotelService.createOrExpandFloors(
+        req.body ?? {},
+        getOriginTerminal(req)
+      );
+      res.status(201).json(floors);
+    })
+  );
+
+  router.delete(
+    '/floors/:floorNumber',
+    asyncHandler(async (req, res) => {
+      const result = await hotelService.deleteFloor(
+        Number(req.params.floorNumber),
+        getOriginTerminal(req)
+      );
+      res.json(result);
+    })
+  );
+
+  // Centralized Pricing Control (Room Types & Add-On Services)
+  router.get(
+    '/pricing',
+    asyncHandler(async (_req, res) => {
+      const catalog = await hotelService.getPricingCatalog();
+      res.json(catalog);
+    })
+  );
+
+  router.get(
+    '/pricing/preview',
+    asyncHandler(async (req, res) => {
+      const roomType = String(req.query.roomType || 'single');
+      const preview = await hotelService.previewRoomTypePriceUpdate(roomType);
+      res.json(preview);
+    })
+  );
+
+  router.put(
+    '/pricing/room-types/:roomType',
+    asyncHandler(async (req, res) => {
+      const result = await hotelService.updateRoomTypePrice(
+        String(req.params.roomType),
+        {
+          defaultRate: Number(req.body?.defaultRate),
+          defaultBedCount:
+            req.body?.defaultBedCount !== undefined
+              ? Number(req.body.defaultBedCount)
+              : undefined,
+          applyToUnbookedRooms: Boolean(req.body?.applyToUnbookedRooms),
+          updatedBy: req.body?.updatedBy ?? null,
+        },
+        getOriginTerminal(req)
+      );
+      res.json(result);
+    })
+  );
+
+  router.post(
+    '/pricing/services',
+    asyncHandler(async (req, res) => {
+      const saved = await hotelService.upsertServicePrice(req.body, getOriginTerminal(req));
+      res.status(201).json(saved);
+    })
+  );
+
+  router.put(
+    '/pricing/services/:serviceId',
+    asyncHandler(async (req, res) => {
+      const saved = await hotelService.upsertServicePrice(
+        { ...req.body, id: String(req.params.serviceId) },
+        getOriginTerminal(req)
+      );
+      res.json(saved);
+    })
+  );
+
   // Rooms Inventory & Status Operations (Atomic Transactions + SELECT ... FOR UPDATE)
+  router.post(
+    '/rooms/bulk',
+    asyncHandler(async (req, res) => {
+      const result = await hotelService.bulkCreateRooms(req.body, getOriginTerminal(req));
+      res.status(201).json(result);
+    })
+  );
+
   router.post(
     '/rooms',
     asyncHandler(async (req, res) => {

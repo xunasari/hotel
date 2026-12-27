@@ -1,16 +1,22 @@
 import { DbClientLike, PoolLike, withTransaction } from '../db';
 import {
   AccountingAuditDto,
+  BulkCreateRoomsInput,
+  BulkCreateRoomsResult,
   ConflictError,
   ExpenseItemDto,
   FolioDto,
   FolioTransactionDto,
   GlobalCampaignDto,
   GuestDto,
+  HotelFloorDto,
   KitchenOrderDto,
   NotFoundError,
   OrderItemDto,
   RoomDto,
+  RoomTypePricingDto,
+  RoomTypePricingPreviewDto,
+  ServicePricingItemDto,
   SyncEventDto,
   TransportationTripDto,
   ValidationError,
@@ -24,6 +30,9 @@ export interface BootstrapSnapshot {
   accountingAudits: AccountingAuditDto[];
   expenses: ExpenseItemDto[];
   campaigns: GlobalCampaignDto[];
+  floors?: HotelFloorDto[];
+  roomTypePricing?: RoomTypePricingDto[];
+  serviceCatalog?: ServicePricingItemDto[];
 }
 
 export interface Broadcaster {
@@ -35,6 +44,8 @@ export interface Broadcaster {
       | 'expense_updated'
       | 'campaign_updated'
       | 'audit_updated'
+      | 'floors_updated'
+      | 'pricing_updated'
       | 'bootstrap_synced',
     payload: T,
     options?: { entityId?: string; originTerminalId?: string }
@@ -467,18 +478,31 @@ export class HotelService {
   // BOOTSTRAP & FULL SNAPSHOT
   // =========================================================================
   async getBootstrapState(): Promise<BootstrapSnapshot> {
-    const [roomsRes, foliosRes, kdsRes, tripsRes, auditsRes, expensesRes, campsRes] =
-      await Promise.all([
-        this.pool.query(
-          `SELECT * FROM rooms ORDER BY (NULLIF(regexp_replace(room_number, '[^0-9]', '', 'g'), '')::int), room_number`
-        ),
-        this.pool.query(`SELECT * FROM folios ORDER BY created_at DESC`),
-        this.pool.query(`SELECT * FROM service_orders ORDER BY ordered_at DESC`),
-        this.pool.query(`SELECT * FROM transportation_logs ORDER BY scheduled_time DESC`),
-        this.pool.query(`SELECT * FROM accounting_audit ORDER BY created_at DESC`),
-        this.pool.query(`SELECT * FROM expenses ORDER BY recorded_at DESC`),
-        this.pool.query(`SELECT * FROM global_campaigns ORDER BY created_at DESC`),
-      ]);
+    const [
+      roomsRes,
+      foliosRes,
+      kdsRes,
+      tripsRes,
+      auditsRes,
+      expensesRes,
+      campsRes,
+      floorsRes,
+      roomPricingRes,
+      serviceCatalogRes,
+    ] = await Promise.all([
+      this.pool.query(
+        `SELECT * FROM rooms ORDER BY (NULLIF(regexp_replace(room_number, '[^0-9]', '', 'g'), '')::int), room_number`
+      ),
+      this.pool.query(`SELECT * FROM folios ORDER BY created_at DESC`),
+      this.pool.query(`SELECT * FROM service_orders ORDER BY ordered_at DESC`),
+      this.pool.query(`SELECT * FROM transportation_logs ORDER BY scheduled_time DESC`),
+      this.pool.query(`SELECT * FROM accounting_audit ORDER BY created_at DESC`),
+      this.pool.query(`SELECT * FROM expenses ORDER BY recorded_at DESC`),
+      this.pool.query(`SELECT * FROM global_campaigns ORDER BY created_at DESC`),
+      this.pool.query(`SELECT * FROM hotel_floors ORDER BY floor_number ASC`),
+      this.pool.query(`SELECT * FROM room_type_pricing ORDER BY default_rate ASC`),
+      this.pool.query(`SELECT * FROM service_pricing_catalog ORDER BY category ASC, title ASC`),
+    ]);
 
     return {
       rooms: roomsRes.rows.map((r) => this.mapRoomRow(r)),
@@ -546,6 +570,31 @@ export class HotelService {
         receiptNumber: (r.receipt_number as string | null) ?? null,
       })),
       campaigns: campsRes.rows.map((r) => this.mapCampaignRow(r)),
+      floors: floorsRes.rows.map((r) => ({
+        floorNumber: Number(r.floor_number),
+        label: (r.label as string) || `Floor ${r.floor_number}`,
+        labelAr: (r.label_ar as string | null) ?? `الطابق ${r.floor_number}`,
+        isActive: r.is_active !== false,
+      })),
+      roomTypePricing: roomPricingRes.rows.map((r) => ({
+        roomType: toDartRoomType(r.room_type as string),
+        defaultRate: Number(r.default_rate),
+        defaultBedCount: Number(r.default_bed_count ?? 1),
+        hasOverride: Boolean(r.has_override),
+        updatedBy: (r.updated_by as string | null) ?? null,
+        updatedAt: r.updated_at ? new Date(r.updated_at as string).toISOString() : null,
+      })),
+      serviceCatalog: serviceCatalogRes.rows.map((r) => ({
+        id: r.service_id as string,
+        title: r.title as string,
+        titleAr: (r.title_ar as string | null) ?? null,
+        category: toDartOrderCategory(r.category as string),
+        defaultPrice: Number(r.default_price),
+        iconCode: (r.icon_code as string) || 'service',
+        isActive: r.is_active !== false,
+        updatedBy: (r.updated_by as string | null) ?? null,
+        updatedAt: r.updated_at ? new Date(r.updated_at as string).toISOString() : null,
+      })),
     };
   }
 
@@ -574,6 +623,12 @@ export class HotelService {
       }
 
       for (const r of snapshot.rooms) {
+        await client.query(
+          `INSERT INTO hotel_floors (floor_number, label, label_ar)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (floor_number) DO NOTHING`,
+          [r.floor, `Floor ${r.floor}`, `الطابق ${r.floor}`]
+        );
         await client.query(
           `INSERT INTO rooms (client_id, room_number, floor, bed_count, room_type, nightly_rate, status, guest_json, orders_json)
            VALUES ($1, $2, $3, $4, $5::room_category_type, $6, $7::room_status_type, $8::jsonb, $9::jsonb)
@@ -789,7 +844,7 @@ export class HotelService {
     room: RoomDto,
     originTerminalId?: string
   ): Promise<RoomDto> {
-    if (!room.roomNumber?.trim()) {
+      if (!room.roomNumber?.trim()) {
       throw new ValidationError('roomNumber is required');
     }
 
@@ -802,6 +857,14 @@ export class HotelService {
         throw new ConflictError(`Room ${room.roomNumber} already exists`);
       }
 
+      const floorNum = Math.max(1, Number(room.floor || 1));
+      await client.query(
+        `INSERT INTO hotel_floors (floor_number, label, label_ar)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (floor_number) DO NOTHING`,
+        [floorNum, `Floor ${floorNum}`, `الطابق ${floorNum}`]
+      );
+
       const res = await client.query(
         `INSERT INTO rooms (client_id, room_number, floor, bed_count, room_type, nightly_rate, status, guest_json, orders_json)
          VALUES ($1, $2, $3, $4, $5::room_category_type, $6, $7::room_status_type, NULL, '[]'::jsonb)
@@ -809,7 +872,7 @@ export class HotelService {
         [
           room.id,
           room.roomNumber.trim(),
-          room.floor,
+          floorNum,
           room.bedCount,
           toPgRoomType(room.type),
           room.nightlyRate,
@@ -933,8 +996,9 @@ export class HotelService {
       const reservationRes = await client.query<{
         reservation_id: string;
         deposit_amount: string | number | null;
+        quoted_nightly_rate: string | number | null;
       }>(
-        `SELECT reservation_id, deposit_amount
+        `SELECT reservation_id, deposit_amount, quoted_nightly_rate
          FROM reservations
          WHERE room_number = $1 AND status = 'confirmed'
          ORDER BY created_at DESC
@@ -953,6 +1017,25 @@ export class HotelService {
           : roomRow.status === 'reserved'
             ? fallbackGuestDeposit
             : fallbackGuestDeposit;
+
+      // Resolve effective booking nightly rate: preserve reservation quote first, else centralized override, else room rate
+      const pricingRes = await client.query<{
+        default_rate: string | number;
+        has_override: boolean;
+      }>(
+        `SELECT default_rate, has_override FROM room_type_pricing WHERE room_type = $1::room_category_type`,
+        [roomRow.room_type]
+      );
+      const pricingRow = pricingRes.rows[0];
+      const resQuotedRate = dbReservationRow?.quoted_nightly_rate
+        ? Number(dbReservationRow.quoted_nightly_rate)
+        : Number(guest.quotedNightlyRate ?? 0);
+      const effectiveBookingNightlyRate =
+        resQuotedRate > 0
+          ? resQuotedRate
+          : pricingRow?.has_override
+            ? Number(pricingRow.default_rate)
+            : Number(roomRow.nightly_rate);
 
       const rawInitialDeposit = Number(options?.initialDeposit ?? 0);
       const initialDeposit =
@@ -1039,7 +1122,7 @@ export class HotelService {
         checkInDate: guest.checkInDate || nowIso,
         expectedCheckOutDate: null,
         actualCheckOutDate: null,
-        nightlyRate: Number(roomRow.nightly_rate),
+        nightlyRate: effectiveBookingNightlyRate,
         season,
         discountAmount: 0,
         discountPercentage: 0,
@@ -1159,22 +1242,39 @@ export class HotelService {
         );
       }
 
+      const pricingRes = await client.query<{
+        default_rate: string | number;
+        has_override: boolean;
+      }>(
+        `SELECT default_rate, has_override FROM room_type_pricing WHERE room_type = $1::room_category_type`,
+        [roomRes.rows[0].room_type]
+      );
+      const pricingRow = pricingRes.rows[0];
+      const quotedRate =
+        guest.quotedNightlyRate && Number(guest.quotedNightlyRate) > 0
+          ? Number(guest.quotedNightlyRate)
+          : pricingRow?.has_override
+            ? Number(pricingRow.default_rate)
+            : Number(roomRes.rows[0].nightly_rate);
+
       const rawDeposit = Number(options?.depositAmount ?? guest.depositAmount ?? 0);
       const depositAmount = Number.isFinite(rawDeposit) && rawDeposit > 0 ? rawDeposit : 0;
       const normalizedGuest: GuestDto = {
         ...guest,
         depositAmount,
+        quotedNightlyRate: quotedRate,
       };
 
       await client.query(
-        `INSERT INTO reservations (room_number, guest_name, phone, eta, deposit_amount, special_requests)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
+        `INSERT INTO reservations (room_number, guest_name, phone, eta, deposit_amount, quoted_nightly_rate, special_requests)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
         [
           roomNumber.trim(),
           guest.name.trim(),
           guest.phone || 'N/A',
           guest.checkInDate || new Date().toISOString(),
           depositAmount,
+          quotedRate,
           guest.notes ?? null,
         ]
       );
@@ -2364,5 +2464,520 @@ export class HotelService {
       });
     }
     return { processed, failed };
+  }
+
+  // =========================================================================
+  // DYNAMIC FLOORS & BULK ROOM CREATION
+  // =========================================================================
+  async listFloors(): Promise<HotelFloorDto[]> {
+    const res = await this.pool.query(
+      `SELECT f.floor_number,
+              f.label,
+              f.label_ar,
+              f.is_active,
+              COUNT(r.room_number)::int AS total_rooms,
+              COUNT(*) FILTER (WHERE r.status = 'available')::int AS empty_rooms,
+              COUNT(*) FILTER (WHERE r.status = 'occupied')::int AS occupied_rooms,
+              COUNT(*) FILTER (WHERE r.status = 'reserved')::int AS reserved_rooms,
+              COUNT(*) FILTER (WHERE r.status IN ('cleaning', 'maintenance'))::int AS cleaning_rooms
+       FROM hotel_floors f
+       LEFT JOIN rooms r ON r.floor = f.floor_number
+       GROUP BY f.floor_number, f.label, f.label_ar, f.is_active
+       ORDER BY f.floor_number ASC`
+    );
+
+    return res.rows.map((row) => ({
+      floorNumber: Number(row.floor_number),
+      label: (row.label as string) || `Floor ${row.floor_number}`,
+      labelAr: (row.label_ar as string | null) ?? `الطابق ${row.floor_number}`,
+      isActive: row.is_active !== false,
+      totalRooms: Number(row.total_rooms ?? 0),
+      emptyRooms: Number(row.empty_rooms ?? 0),
+      occupiedRooms: Number(row.occupied_rooms ?? 0),
+      reservedRooms: Number(row.reserved_rooms ?? 0),
+      cleaningRooms: Number(row.cleaning_rooms ?? 0),
+    }));
+  }
+
+  async createOrExpandFloors(
+    params: {
+      floorNumber?: number;
+      expandToFloor?: number;
+      label?: string | null;
+      labelAr?: string | null;
+    },
+    originTerminalId?: string
+  ): Promise<HotelFloorDto[]> {
+    const expandTo = params.expandToFloor !== undefined ? Number(params.expandToFloor) : undefined;
+    const singleFloor = params.floorNumber !== undefined ? Number(params.floorNumber) : undefined;
+
+    if (
+      (expandTo === undefined || !Number.isInteger(expandTo) || expandTo < 1 || expandTo > 100) &&
+      (singleFloor === undefined || !Number.isInteger(singleFloor) || singleFloor < 1 || singleFloor > 100)
+    ) {
+      throw new ValidationError('floorNumber or expandToFloor must be an integer between 1 and 100');
+    }
+
+    await withTransaction(this.pool, async (client) => {
+      if (expandTo !== undefined && Number.isInteger(expandTo)) {
+        for (let f = 1; f <= expandTo; f++) {
+          await client.query(
+            `INSERT INTO hotel_floors (floor_number, label, label_ar)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (floor_number) DO NOTHING`,
+            [f, `Floor ${f}`, `الطابق ${f}`]
+          );
+        }
+      }
+      if (singleFloor !== undefined && Number.isInteger(singleFloor)) {
+        const label = params.label?.trim() || `Floor ${singleFloor}`;
+        const labelAr = params.labelAr?.trim() || `الطابق ${singleFloor}`;
+        await client.query(
+          `INSERT INTO hotel_floors (floor_number, label, label_ar)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (floor_number) DO UPDATE SET
+             label = EXCLUDED.label,
+             label_ar = EXCLUDED.label_ar`,
+          [singleFloor, label, labelAr]
+        );
+      }
+    });
+
+    const floors = await this.listFloors();
+    this.broadcaster?.broadcast('floors_updated', floors, { originTerminalId });
+    return floors;
+  }
+
+  async deleteFloor(floorNumber: number, originTerminalId?: string): Promise<{ deletedFloor: number }> {
+    const num = Number(floorNumber);
+    if (!Number.isInteger(num) || num < 1) {
+      throw new ValidationError('Invalid floorNumber');
+    }
+
+    await withTransaction(this.pool, async (client) => {
+      const roomsOnFloor = await client.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM rooms WHERE floor = $1`,
+        [num]
+      );
+      const count = Number(roomsOnFloor.rows[0]?.count ?? '0');
+      if (count > 0) {
+        throw new ConflictError(
+          `Floor ${num} still has ${count} room(s). Move or delete those rooms first.`
+        );
+      }
+      const del = await client.query(
+        `DELETE FROM hotel_floors WHERE floor_number = $1 RETURNING floor_number`,
+        [num]
+      );
+      if (del.rows.length === 0) {
+        throw new NotFoundError(`Floor ${num} not found`);
+      }
+    });
+
+    const floors = await this.listFloors();
+    this.broadcaster?.broadcast('floors_updated', floors, { originTerminalId });
+    return { deletedFloor: num };
+  }
+
+  async bulkCreateRooms(
+    input: BulkCreateRoomsInput,
+    originTerminalId?: string
+  ): Promise<BulkCreateRoomsResult> {
+    const floorNum = Number(input.floor);
+    const start = Number(input.startNumber);
+    const end = Number(input.endNumber);
+    const bedCount = Number(input.bedCount || 1);
+    const prefix = (input.prefix ?? '').trim();
+    const padding = Math.max(0, Math.min(6, Number(input.padding ?? 0)));
+    const skipDuplicates = Boolean(input.skipDuplicates);
+
+    if (!Number.isInteger(floorNum) || floorNum < 1 || floorNum > 100) {
+      throw new ValidationError('Floor must be an integer between 1 and 100');
+    }
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
+      throw new ValidationError('Invalid room number range: startNumber must be <= endNumber');
+    }
+    if (end - start + 1 > 200) {
+      throw new ValidationError('Bulk room batch cannot exceed 200 rooms per request');
+    }
+    if (!Number.isInteger(bedCount) || bedCount < 1 || bedCount > 20) {
+      throw new ValidationError('Bed capacity must be between 1 and 20');
+    }
+
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    for (let n = start; n <= end; n++) {
+      const formattedNum = padding > 0 ? String(n).padStart(padding, '0') : String(n);
+      const roomNum = `${prefix}${formattedNum}`.trim();
+      if (roomNum.length > 10) {
+        throw new ValidationError(`Generated room number "${roomNum}" exceeds 10 characters`);
+      }
+      if (!seen.has(roomNum)) {
+        seen.add(roomNum);
+        candidates.push(roomNum);
+      }
+    }
+
+    const result = await withTransaction(this.pool, async (client) => {
+      // Ensure target floor exists
+      await client.query(
+        `INSERT INTO hotel_floors (floor_number, label, label_ar)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (floor_number) DO NOTHING`,
+        [floorNum, `Floor ${floorNum}`, `الطابق ${floorNum}`]
+      );
+
+      // Resolve nightly rate: explicit input or centralized room_type_pricing rate
+      let nightlyRate = Number(input.nightlyRate ?? 0);
+      if (!Number.isFinite(nightlyRate) || nightlyRate <= 0) {
+        const pricingRes = await client.query<{ default_rate: string | number }>(
+          `SELECT default_rate FROM room_type_pricing WHERE room_type = $1::room_category_type`,
+          [toPgRoomType(input.roomType)]
+        );
+        nightlyRate = pricingRes.rows.length > 0 ? Number(pricingRes.rows[0].default_rate) : 100;
+      }
+
+      // Lock existing rooms matching candidate numbers
+      const existingRoomsRes = await client.query<{ room_number: string; status: string }>(
+        `SELECT room_number, status FROM rooms WHERE room_number = ANY($1::text[]) FOR UPDATE`,
+        [candidates]
+      );
+      const confirmedResRes = await client.query<{ room_number: string }>(
+        `SELECT DISTINCT room_number FROM reservations WHERE room_number = ANY($1::text[]) AND status = 'confirmed' FOR UPDATE`,
+        [candidates]
+      );
+
+      const existingMap = new Map<string, string>();
+      for (const r of existingRoomsRes.rows) {
+        existingMap.set(r.room_number, r.status);
+      }
+      const reservedSet = new Set<string>(confirmedResRes.rows.map((r) => r.room_number));
+
+      const duplicates: string[] = [];
+      const protectedRoomNumbers: string[] = [];
+      const toCreate: string[] = [];
+
+      for (const num of candidates) {
+        const existingStatus = existingMap.get(num);
+        const hasRes = reservedSet.has(num);
+        if (existingStatus !== undefined || hasRes) {
+          duplicates.push(num);
+          if (existingStatus === 'occupied' || existingStatus === 'reserved' || hasRes) {
+            protectedRoomNumbers.push(num);
+          }
+        } else {
+          toCreate.push(num);
+        }
+      }
+
+      if (duplicates.length > 0 && !skipDuplicates) {
+        throw new ConflictError(
+          `Duplicate room numbers detected (${duplicates.slice(0, 8).join(', ')}${
+            duplicates.length > 8 ? '...' : ''
+          }). Enable "Skip Duplicates" or choose a different range.`
+        );
+      }
+
+      const createdRooms: RoomDto[] = [];
+      const baseTs = Date.now();
+      for (let i = 0; i < toCreate.length; i++) {
+        const num = toCreate[i];
+        const clientId = `room_${num}_${baseTs + i}`;
+        const insertRes = await client.query(
+          `INSERT INTO rooms (client_id, room_number, floor, bed_count, room_type, nightly_rate, status, guest_json, orders_json)
+           VALUES ($1, $2, $3, $4, $5::room_category_type, $6, 'available', NULL, '[]'::jsonb)
+           RETURNING *`,
+          [clientId, num, floorNum, bedCount, toPgRoomType(input.roomType), nightlyRate]
+        );
+        const mapped = this.mapRoomRow(insertRes.rows[0]);
+        createdRooms.push(mapped);
+        await this.logSyncAudit(client, 'rooms', mapped.roomNumber, 'INSERT', mapped);
+      }
+
+      const floorRowRes = await client.query(
+        `SELECT * FROM hotel_floors WHERE floor_number = $1`,
+        [floorNum]
+      );
+      const floorDto: HotelFloorDto = {
+        floorNumber: floorNum,
+        label: (floorRowRes.rows[0]?.label as string) || `Floor ${floorNum}`,
+        labelAr: (floorRowRes.rows[0]?.label_ar as string | null) ?? `الطابق ${floorNum}`,
+        isActive: true,
+      };
+
+      return {
+        floor: floorDto,
+        createdRooms,
+        skippedRoomNumbers: duplicates,
+        protectedRoomNumbers,
+      };
+    });
+
+    if (result.createdRooms.length > 0) {
+      this.broadcaster?.broadcast('floors_updated', await this.listFloors(), { originTerminalId });
+      this.broadcaster?.broadcast('bootstrap_synced', { bulkCreatedCount: result.createdRooms.length }, {
+        originTerminalId,
+      });
+    }
+    return result;
+  }
+
+  // =========================================================================
+  // CENTRALIZED PRICING CONTROL (ROOM TYPES & ADD-ON SERVICES)
+  // =========================================================================
+  async getPricingCatalog(): Promise<{
+    roomTypes: RoomTypePricingDto[];
+    services: ServicePricingItemDto[];
+  }> {
+    const [rtRes, srvRes] = await Promise.all([
+      this.pool.query(`SELECT * FROM room_type_pricing ORDER BY default_rate ASC`),
+      this.pool.query(`SELECT * FROM service_pricing_catalog ORDER BY category ASC, title ASC`),
+    ]);
+
+    return {
+      roomTypes: rtRes.rows.map((r) => ({
+        roomType: toDartRoomType(r.room_type as string),
+        defaultRate: Number(r.default_rate),
+        defaultBedCount: Number(r.default_bed_count ?? 1),
+        hasOverride: Boolean(r.has_override),
+        updatedBy: (r.updated_by as string | null) ?? null,
+        updatedAt: r.updated_at ? new Date(r.updated_at as string).toISOString() : null,
+      })),
+      services: srvRes.rows.map((r) => ({
+        id: r.service_id as string,
+        title: r.title as string,
+        titleAr: (r.title_ar as string | null) ?? null,
+        category: toDartOrderCategory(r.category as string),
+        defaultPrice: Number(r.default_price),
+        iconCode: (r.icon_code as string) || 'service',
+        isActive: r.is_active !== false,
+        updatedBy: (r.updated_by as string | null) ?? null,
+        updatedAt: r.updated_at ? new Date(r.updated_at as string).toISOString() : null,
+      })),
+    };
+  }
+
+  async previewRoomTypePriceUpdate(roomType: string): Promise<RoomTypePricingPreviewDto> {
+    const pgType = toPgRoomType(roomType);
+    const res = await this.pool.query<{
+      unbooked_count: number;
+      occupied_count: number;
+      reserved_count: number;
+      total_count: number;
+    }>(
+      `SELECT
+         COUNT(*) FILTER (
+           WHERE r.status IN ('available', 'cleaning', 'maintenance')
+             AND NOT EXISTS (
+               SELECT 1 FROM reservations res
+               WHERE res.room_number = r.room_number AND res.status = 'confirmed'
+             )
+         )::int AS unbooked_count,
+         COUNT(*) FILTER (WHERE r.status = 'occupied')::int AS occupied_count,
+         COUNT(*) FILTER (
+           WHERE r.status = 'reserved'
+             OR EXISTS (
+               SELECT 1 FROM reservations res
+               WHERE res.room_number = r.room_number AND res.status = 'confirmed'
+             )
+         )::int AS reserved_count,
+         COUNT(*)::int AS total_count
+       FROM rooms r
+       WHERE r.room_type = $1::room_category_type`,
+      [pgType]
+    );
+
+    const row = res.rows[0];
+    return {
+      roomType: toDartRoomType(pgType),
+      unbookedCount: Number(row?.unbooked_count ?? 0),
+      protectedOccupiedCount: Number(row?.occupied_count ?? 0),
+      protectedReservedCount: Number(row?.reserved_count ?? 0),
+      totalCount: Number(row?.total_count ?? 0),
+    };
+  }
+
+  async updateRoomTypePrice(
+    roomType: string,
+    params: {
+      defaultRate: number;
+      defaultBedCount?: number;
+      applyToUnbookedRooms?: boolean;
+      updatedBy?: string | null;
+    },
+    originTerminalId?: string
+  ): Promise<{
+    pricing: RoomTypePricingDto;
+    updatedRoomCount: number;
+    skippedProtectedCount: number;
+    updatedRooms: RoomDto[];
+  }> {
+    const nextRate = Number(params.defaultRate);
+    if (!Number.isFinite(nextRate) || nextRate <= 0) {
+      throw new ValidationError('defaultRate must be greater than 0');
+    }
+
+    const pgType = toPgRoomType(roomType);
+    const applyToUnbooked = Boolean(params.applyToUnbookedRooms);
+
+    const result = await withTransaction(this.pool, async (client) => {
+      const upsertRes = await client.query(
+        `INSERT INTO room_type_pricing (room_type, default_rate, default_bed_count, has_override, updated_by, updated_at)
+         VALUES ($1::room_category_type, $2, $3, TRUE, $4, NOW())
+         ON CONFLICT (room_type) DO UPDATE SET
+           default_rate = EXCLUDED.default_rate,
+           default_bed_count = COALESCE($3, room_type_pricing.default_bed_count),
+           has_override = TRUE,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()
+         RETURNING *`,
+        [
+          pgType,
+          nextRate,
+          params.defaultBedCount ? Number(params.defaultBedCount) : 1,
+          params.updatedBy ?? null,
+        ]
+      );
+
+      let updatedRooms: RoomDto[] = [];
+      let skippedProtectedCount = 0;
+
+      const protectedRes = await client.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM rooms r
+         WHERE r.room_type = $1::room_category_type
+           AND (
+             r.status IN ('occupied', 'reserved')
+             OR EXISTS (
+               SELECT 1 FROM reservations res
+               WHERE res.room_number = r.room_number AND res.status = 'confirmed'
+             )
+           )`,
+        [pgType]
+      );
+      skippedProtectedCount = Number(protectedRes.rows[0]?.count ?? '0');
+
+      if (applyToUnbooked) {
+        const updateRes = await client.query(
+          `UPDATE rooms r
+           SET nightly_rate = $1, updated_at = NOW()
+           WHERE r.room_type = $2::room_category_type
+             AND r.status IN ('available', 'cleaning', 'maintenance')
+             AND NOT EXISTS (
+               SELECT 1 FROM reservations res
+               WHERE res.room_number = r.room_number AND res.status = 'confirmed'
+             )
+           RETURNING *`,
+          [nextRate, pgType]
+        );
+        updatedRooms = updateRes.rows.map((r) => this.mapRoomRow(r));
+      }
+
+      const pRow = upsertRes.rows[0];
+      const pricing: RoomTypePricingDto = {
+        roomType: toDartRoomType(pRow.room_type as string),
+        defaultRate: Number(pRow.default_rate),
+        defaultBedCount: Number(pRow.default_bed_count ?? 1),
+        hasOverride: Boolean(pRow.has_override),
+        updatedBy: (pRow.updated_by as string | null) ?? null,
+        updatedAt: pRow.updated_at ? new Date(pRow.updated_at as string).toISOString() : null,
+      };
+
+      await this.logSyncAudit(client, 'room_type_pricing', pgType, 'UPDATE', {
+        defaultRate: nextRate,
+        applyToUnbooked,
+        updatedRoomCount: updatedRooms.length,
+        skippedProtectedCount,
+      });
+
+      return {
+        pricing,
+        updatedRoomCount: updatedRooms.length,
+        skippedProtectedCount,
+        updatedRooms,
+      };
+    });
+
+    this.broadcaster?.broadcast('pricing_updated', await this.getPricingCatalog(), {
+      entityId: result.pricing.roomType,
+      originTerminalId,
+    });
+    if (result.updatedRoomCount > 0) {
+      this.broadcaster?.broadcast('bootstrap_synced', { updatedRoomRates: result.updatedRoomCount }, {
+        originTerminalId,
+      });
+    }
+    return result;
+  }
+
+  async upsertServicePrice(
+    item: {
+      id: string;
+      title: string;
+      titleAr?: string | null;
+      category: string;
+      defaultPrice: number;
+      iconCode?: string;
+      isActive?: boolean;
+      updatedBy?: string | null;
+    },
+    originTerminalId?: string
+  ): Promise<ServicePricingItemDto> {
+    if (!item.id?.trim() || !item.title?.trim()) {
+      throw new ValidationError('Service id and title are required');
+    }
+    const price = Number(item.defaultPrice);
+    if (!Number.isFinite(price) || price < 0) {
+      throw new ValidationError('Service defaultPrice must be >= 0');
+    }
+
+    const saved = await withTransaction(this.pool, async (client) => {
+      const res = await client.query(
+        `INSERT INTO service_pricing_catalog (
+           service_id, title, title_ar, category, default_price, icon_code, is_active, updated_by, updated_at
+         ) VALUES ($1, $2, $3, $4::order_category_type, $5, $6, $7, $8, NOW())
+         ON CONFLICT (service_id) DO UPDATE SET
+           title = EXCLUDED.title,
+           title_ar = EXCLUDED.title_ar,
+           category = EXCLUDED.category,
+           default_price = EXCLUDED.default_price,
+           icon_code = EXCLUDED.icon_code,
+           is_active = EXCLUDED.is_active,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()
+         RETURNING *`,
+        [
+          item.id.trim(),
+          item.title.trim(),
+          item.titleAr ?? null,
+          toPgOrderCategory(item.category || 'service'),
+          price,
+          item.iconCode || 'service',
+          item.isActive !== false,
+          item.updatedBy ?? null,
+        ]
+      );
+      const row = res.rows[0];
+      await this.logSyncAudit(client, 'service_pricing_catalog', row.service_id as string, 'UPDATE', {
+        defaultPrice: price,
+      });
+
+      return {
+        id: row.service_id as string,
+        title: row.title as string,
+        titleAr: (row.title_ar as string | null) ?? null,
+        category: toDartOrderCategory(row.category as string),
+        defaultPrice: Number(row.default_price),
+        iconCode: (row.icon_code as string) || 'service',
+        isActive: row.is_active !== false,
+        updatedBy: (row.updated_by as string | null) ?? null,
+        updatedAt: row.updated_at ? new Date(row.updated_at as string).toISOString() : null,
+      };
+    });
+
+    this.broadcaster?.broadcast('pricing_updated', await this.getPricingCatalog(), {
+      entityId: saved.id,
+      originTerminalId,
+    });
+    return saved;
   }
 }

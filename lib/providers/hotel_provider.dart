@@ -5,9 +5,12 @@ import '../models/expense_item.dart';
 import '../models/folio.dart';
 import '../models/global_campaign.dart';
 import '../models/guest.dart';
+import '../models/hotel_floor.dart';
 import '../models/kitchen_order.dart';
+import '../models/menu_catalog.dart';
 import '../models/order_item.dart';
 import '../models/room.dart';
+import '../models/room_type_pricing.dart';
 import '../models/transportation_trip.dart';
 import '../services/backend_sync_service.dart';
 import '../services/storage_service.dart';
@@ -26,6 +29,9 @@ class HotelProvider extends ChangeNotifier {
   List<Folio> _folios = [];
   List<ExpenseItem> _expenses = [];
   List<GlobalCampaign> _campaigns = [];
+  List<HotelFloor> _floors = [];
+  List<RoomTypePricing> _roomTypePricing = [];
+  List<MenuItemCatalog> _serviceCatalog = [];
   bool _isLoading = true;
 
   // Filter & Search states
@@ -58,6 +64,43 @@ class HotelProvider extends ChangeNotifier {
   List<Folio> get folios => List.unmodifiable(_folios);
   List<ExpenseItem> get expenses => List.unmodifiable(_expenses);
   List<GlobalCampaign> get campaigns => List.unmodifiable(_campaigns);
+  List<RoomTypePricing> get roomTypePricingList =>
+      List.unmodifiable(_roomTypePricing.isEmpty ? RoomTypePricing.defaultList() : _roomTypePricing);
+  List<MenuItemCatalog> get serviceCatalog =>
+      List.unmodifiable(_serviceCatalog.isEmpty ? DefaultHotelMenu.items : _serviceCatalog);
+  List<MenuItemCatalog> get activeServiceCatalog =>
+      serviceCatalog.where((s) => s.isActive).toList();
+
+  /// Dynamically merged hotel floors sorted ascending (configured floors + room floors)
+  List<HotelFloor> get floors {
+    final map = <int, HotelFloor>{
+      for (final f in _floors) f.floorNumber: f,
+    };
+    for (final r in _rooms) {
+      map.putIfAbsent(
+        r.floor,
+        () => HotelFloor(
+          floorNumber: r.floor,
+          label: 'Floor ${r.floor}',
+          labelAr: 'الطابق ${r.floor}',
+        ),
+      );
+    }
+    final sortedNums = map.keys.toList()..sort();
+    return sortedNums.map((floorNum) {
+      final base = map[floorNum]!;
+      final floorRooms = _rooms.where((r) => r.floor == floorNum).toList();
+      return base.copyWith(
+        totalRooms: floorRooms.length,
+        emptyRooms: floorRooms.where((r) => r.isEmpty).length,
+        occupiedRooms: floorRooms.where((r) => r.isOccupied).length,
+        reservedRooms: floorRooms.where((r) => r.isReserved).length,
+        cleaningRooms: floorRooms.where((r) => r.isCleaning).length,
+      );
+    }).toList();
+  }
+
+  List<int> get availableFloors => floors.map((f) => f.floorNumber).toList();
   List<GlobalCampaign> get activeCampaigns =>
       _campaigns.where((c) => c.isCurrentlyActive()).toList();
   List<Folio> get activeFolios => _folios.where((f) => !f.isSettled).toList();
@@ -175,6 +218,28 @@ class HotelProvider extends ChangeNotifier {
     _folios = await _storageService.loadFolios();
     _expenses = await _storageService.loadExpenses();
     _campaigns = await _storageService.loadCampaigns();
+    _floors = List<HotelFloor>.from(await _storageService.loadFloors());
+    _roomTypePricing = List<RoomTypePricing>.from(await _storageService.loadRoomTypePricing());
+    _serviceCatalog = List<MenuItemCatalog>.from(await _storageService.loadServiceCatalog());
+
+    // Ensure every room floor is registered dynamically
+    final floorSet = _floors.map((f) => f.floorNumber).toSet();
+    bool floorsChanged = false;
+    for (final r in _rooms) {
+      if (!floorSet.contains(r.floor)) {
+        floorSet.add(r.floor);
+        _floors.add(HotelFloor(
+          floorNumber: r.floor,
+          label: 'Floor ${r.floor}',
+          labelAr: 'الطابق ${r.floor}',
+        ));
+        floorsChanged = true;
+      }
+    }
+    if (floorsChanged) {
+      _floors.sort((a, b) => a.floorNumber.compareTo(b.floorNumber));
+      await _storageService.saveFloors(_floors);
+    }
 
     // Ensure every occupied room has an active Folio
     _ensureOccupiedRoomsHaveFolios();
@@ -271,6 +336,28 @@ class HotelProvider extends ChangeNotifier {
           .map((e) => GlobalCampaign.fromJson(e as Map<String, dynamic>))
           .toList();
       await _storageService.saveCampaigns(_campaigns);
+    }
+    if (snapshot['floors'] is List) {
+      _floors = (snapshot['floors'] as List)
+          .map((e) => HotelFloor.fromJson(e as Map<String, dynamic>))
+          .toList();
+      _floors.sort((a, b) => a.floorNumber.compareTo(b.floorNumber));
+      await _storageService.saveFloors(_floors);
+    }
+    if (snapshot['roomTypePricing'] is List) {
+      _roomTypePricing = (snapshot['roomTypePricing'] as List)
+          .map((e) => RoomTypePricing.fromJson(e as Map<String, dynamic>))
+          .toList();
+      await _storageService.saveRoomTypePricing(_roomTypePricing);
+    }
+    if (snapshot['serviceCatalog'] is List) {
+      final serverServices = (snapshot['serviceCatalog'] as List)
+          .map((e) => MenuItemCatalog.fromJson(e as Map<String, dynamic>))
+          .toList();
+      if (serverServices.isNotEmpty) {
+        _serviceCatalog = serverServices;
+        await _storageService.saveServiceCatalog(_serviceCatalog);
+      }
     }
     if (!_isDisposed) notifyListeners();
   }
@@ -378,6 +465,38 @@ class HotelProvider extends ChangeNotifier {
           }
           await _storageService.saveCampaigns(_campaigns);
           await _syncAllActiveFoliosWithCampaigns();
+          if (!_isDisposed) notifyListeners();
+        }
+        break;
+
+      case 'floors_updated':
+        if (data is List) {
+          _floors = data
+              .map((e) => HotelFloor.fromJson(e as Map<String, dynamic>))
+              .toList();
+          _floors.sort((a, b) => a.floorNumber.compareTo(b.floorNumber));
+          await _storageService.saveFloors(_floors);
+          if (!_isDisposed) notifyListeners();
+        }
+        break;
+
+      case 'pricing_updated':
+        if (data is Map<String, dynamic>) {
+          if (data['roomTypes'] is List) {
+            _roomTypePricing = (data['roomTypes'] as List)
+                .map((e) => RoomTypePricing.fromJson(e as Map<String, dynamic>))
+                .toList();
+            await _storageService.saveRoomTypePricing(_roomTypePricing);
+          }
+          if (data['services'] is List) {
+            final srv = (data['services'] as List)
+                .map((e) => MenuItemCatalog.fromJson(e as Map<String, dynamic>))
+                .toList();
+            if (srv.isNotEmpty) {
+              _serviceCatalog = srv;
+              await _storageService.saveServiceCatalog(_serviceCatalog);
+            }
+          }
           if (!_isDisposed) notifyListeners();
         }
         break;
@@ -548,6 +667,15 @@ class HotelProvider extends ChangeNotifier {
     _rooms.add(newRoom);
     _sortRooms();
     await _storageService.saveRooms(_rooms);
+    if (!_floors.any((f) => f.floorNumber == floor)) {
+      _floors.add(HotelFloor(
+        floorNumber: floor,
+        label: 'Floor $floor',
+        labelAr: 'الطابق $floor',
+      ));
+      _floors.sort((a, b) => a.floorNumber.compareTo(b.floorNumber));
+      await _storageService.saveFloors(_floors);
+    }
 
     await _syncService.sendOperation(
       method: 'POST',
@@ -730,6 +858,8 @@ class HotelProvider extends ChangeNotifier {
 
     await _storageService.saveRooms(_rooms);
 
+    final effectiveBookingNightlyRate = getEffectiveBookingRate(room, existingGuest: guest);
+
     final newFolio = Folio(
       id: folioId,
       roomNumber: room.roomNumber,
@@ -738,7 +868,7 @@ class HotelProvider extends ChangeNotifier {
       guestPhone: guest.phone,
       checkInDate: guest.checkInDate,
       expectedCheckOutDate: guest.expectedCheckOutDate,
-      nightlyRate: room.nightlyRate,
+      nightlyRate: effectiveBookingNightlyRate,
       season: season,
       paidAmount: totalDeposit,
       paymentMethod: safeInitialDeposit > 0
@@ -769,7 +899,11 @@ class HotelProvider extends ChangeNotifier {
     final resolvedDeposit = depositAmount > 0
         ? depositAmount
         : (guest.depositAmount > 0 ? guest.depositAmount : 0.0);
-    final normalizedGuest = guest.copyWith(depositAmount: resolvedDeposit);
+    final quotedRate = getEffectiveBookingRate(room, existingGuest: guest);
+    final normalizedGuest = guest.copyWith(
+      depositAmount: resolvedDeposit,
+      quotedNightlyRate: quotedRate,
+    );
 
     final res = await _syncService.sendOperation(
       method: 'POST',
@@ -1838,6 +1972,9 @@ class HotelProvider extends ChangeNotifier {
     _folios = await _storageService.loadFolios();
     _expenses = await _storageService.loadExpenses();
     _campaigns = await _storageService.loadCampaigns();
+    _floors = List<HotelFloor>.from(await _storageService.loadFloors());
+    _roomTypePricing = List<RoomTypePricing>.from(await _storageService.loadRoomTypePricing());
+    _serviceCatalog = List<MenuItemCatalog>.from(await _storageService.loadServiceCatalog());
     await _syncAllActiveFoliosWithCampaigns();
     _isLoading = false;
     if (!_isDisposed) notifyListeners();
@@ -1856,6 +1993,476 @@ class HotelProvider extends ChangeNotifier {
         force: true,
       );
     }
+  }
+
+  // ===================== Dynamic Floors & Bulk Room Creation =====================
+
+  /// Add a single custom floor (e.g. Floor 5, Floor 20)
+  Future<bool> addFloor({
+    required int floorNumber,
+    String? label,
+    String? labelAr,
+  }) async {
+    if (floorNumber < 1 || floorNumber > 100) return false;
+
+    final floorObj = HotelFloor(
+      floorNumber: floorNumber,
+      label: (label != null && label.trim().isNotEmpty) ? label.trim() : 'Floor $floorNumber',
+      labelAr: (labelAr != null && labelAr.trim().isNotEmpty) ? labelAr.trim() : 'الطابق $floorNumber',
+    );
+
+    final idx = _floors.indexWhere((f) => f.floorNumber == floorNumber);
+    if (idx != -1) {
+      _floors[idx] = floorObj;
+    } else {
+      _floors.add(floorObj);
+      _floors.sort((a, b) => a.floorNumber.compareTo(b.floorNumber));
+    }
+    await _storageService.saveFloors(_floors);
+
+    final res = await _syncService.sendOperation(
+      method: 'POST',
+      path: '/api/floors',
+      body: floorObj.toJson(),
+      type: SyncEventType.floorsUpdated,
+      entityId: '$floorNumber',
+      payload: floorObj.toJson(),
+    );
+
+    if (res.sent && res.data is List) {
+      _floors = (res.data as List)
+          .map((e) => HotelFloor.fromJson(e as Map<String, dynamic>))
+          .toList();
+      await _storageService.saveFloors(_floors);
+    }
+
+    notifyListeners();
+    return true;
+  }
+
+  /// Expand hotel floors continuously up to targetMaxFloor (e.g. 20 or 25 floors)
+  Future<bool> expandFloorsTo(int targetMaxFloor) async {
+    if (targetMaxFloor < 1 || targetMaxFloor > 100) return false;
+
+    final existingNums = _floors.map((f) => f.floorNumber).toSet();
+    for (int f = 1; f <= targetMaxFloor; f++) {
+      if (!existingNums.contains(f)) {
+        _floors.add(HotelFloor(
+          floorNumber: f,
+          label: 'Floor $f',
+          labelAr: 'الطابق $f',
+        ));
+      }
+    }
+    _floors.sort((a, b) => a.floorNumber.compareTo(b.floorNumber));
+    await _storageService.saveFloors(_floors);
+
+    final res = await _syncService.sendOperation(
+      method: 'POST',
+      path: '/api/floors',
+      body: {'expandToFloor': targetMaxFloor},
+      type: SyncEventType.floorsUpdated,
+      entityId: 'expand_$targetMaxFloor',
+      payload: {'expandToFloor': targetMaxFloor},
+    );
+
+    if (res.sent && res.data is List) {
+      _floors = (res.data as List)
+          .map((e) => HotelFloor.fromJson(e as Map<String, dynamic>))
+          .toList();
+      await _storageService.saveFloors(_floors);
+    }
+
+    notifyListeners();
+    return true;
+  }
+
+  /// Delete an empty floor (blocks deletion if any rooms still exist on it)
+  Future<bool> deleteFloor(int floorNumber) async {
+    if (_rooms.any((r) => r.floor == floorNumber)) {
+      return false;
+    }
+
+    _floors.removeWhere((f) => f.floorNumber == floorNumber);
+    await _storageService.saveFloors(_floors);
+
+    final res = await _syncService.sendOperation(
+      method: 'DELETE',
+      path: '/api/floors/$floorNumber',
+      type: SyncEventType.floorsUpdated,
+      entityId: '$floorNumber',
+      payload: {'deletedFloor': floorNumber},
+    );
+
+    if (res.isConflict) {
+      _lastSyncConflict = res.errorMessage;
+      await refreshFromLanServer();
+      return false;
+    }
+
+    notifyListeners();
+    return true;
+  }
+
+  /// Bulk create rooms on any floor with duplicate validation and reservation protection
+  Future<BulkRoomCreationResult> bulkCreateRooms({
+    required int floor,
+    String prefix = '',
+    required int startNumber,
+    required int endNumber,
+    int padding = 0,
+    required RoomType roomType,
+    required int bedCount,
+    double? nightlyRate,
+    bool skipDuplicates = false,
+  }) async {
+    if (floor < 1 || floor > 100 || startNumber < 0 || endNumber < startNumber) {
+      return const BulkRoomCreationResult(
+        success: false,
+        errorMessage: 'Invalid floor or room number range',
+      );
+    }
+    if (endNumber - startNumber + 1 > 200) {
+      return const BulkRoomCreationResult(
+        success: false,
+        errorMessage: 'Maximum 200 rooms per bulk creation batch',
+      );
+    }
+
+    final resolvedRate = (nightlyRate != null && nightlyRate > 0)
+        ? nightlyRate
+        : getDefaultRateForRoomType(roomType);
+
+    final candidates = <String>[];
+    final seen = <String>{};
+    final cleanPrefix = prefix.trim();
+    for (int n = startNumber; n <= endNumber; n++) {
+      final numPart = padding > 0 ? n.toString().padLeft(padding, '0') : '$n';
+      final candidate = '$cleanPrefix$numPart'.trim();
+      if (candidate.isNotEmpty && seen.add(candidate)) {
+        candidates.add(candidate);
+      }
+    }
+
+    final res = await _syncService.sendOperation(
+      method: 'POST',
+      path: '/api/rooms/bulk',
+      body: {
+        'floor': floor,
+        'prefix': cleanPrefix,
+        'startNumber': startNumber,
+        'endNumber': endNumber,
+        'padding': padding,
+        'roomType': roomType.name,
+        'bedCount': bedCount,
+        'nightlyRate': resolvedRate,
+        'skipDuplicates': skipDuplicates,
+      },
+      type: SyncEventType.roomStatusChanged,
+      entityId: 'bulk_floor_$floor',
+      payload: {'floor': floor, 'count': candidates.length},
+    );
+
+    if (res.isConflict) {
+      return BulkRoomCreationResult(
+        success: false,
+        errorMessage: res.errorMessage ?? 'Duplicate room numbers found',
+      );
+    }
+
+    if (res.sent && res.data is Map<String, dynamic>) {
+      final data = res.data as Map<String, dynamic>;
+      final createdList = (data['createdRooms'] as List? ?? const [])
+          .map((e) => Room.fromJson(e as Map<String, dynamic>))
+          .toList();
+      final skippedList = (data['skippedRoomNumbers'] as List? ?? const [])
+          .map((e) => e.toString())
+          .toList();
+      final protectedList = (data['protectedRoomNumbers'] as List? ?? const [])
+          .map((e) => e.toString())
+          .toList();
+
+      for (final created in createdList) {
+        if (!_rooms.any((r) => r.roomNumber == created.roomNumber)) {
+          _rooms.add(created);
+        }
+      }
+      _sortRooms();
+      await _storageService.saveRooms(_rooms);
+      if (data['floor'] is Map<String, dynamic>) {
+        final f = HotelFloor.fromJson(data['floor'] as Map<String, dynamic>);
+        if (!_floors.any((x) => x.floorNumber == f.floorNumber)) {
+          _floors.add(f);
+          _floors.sort((a, b) => a.floorNumber.compareTo(b.floorNumber));
+          await _storageService.saveFloors(_floors);
+        }
+      }
+      notifyListeners();
+      return BulkRoomCreationResult(
+        success: true,
+        createdRooms: createdList,
+        skippedRoomNumbers: skippedList,
+        protectedRoomNumbers: protectedList,
+      );
+    }
+
+    // Offline local validation & creation path
+    final existingMap = <String, Room>{
+      for (final r in _rooms) r.roomNumber.trim(): r,
+    };
+    final duplicates = <String>[];
+    final protectedNums = <String>[];
+    final toCreate = <String>[];
+
+    for (final num in candidates) {
+      final existing = existingMap[num];
+      if (existing != null) {
+        duplicates.add(num);
+        if (existing.isOccupied || existing.isReserved) {
+          protectedNums.add(num);
+        }
+      } else {
+        toCreate.add(num);
+      }
+    }
+
+    if (duplicates.isNotEmpty && !skipDuplicates) {
+      return BulkRoomCreationResult(
+        success: false,
+        errorMessage:
+            'Duplicate room numbers detected (${duplicates.take(6).join(', ')}${duplicates.length > 6 ? '...' : ''})',
+        skippedRoomNumbers: duplicates,
+        protectedRoomNumbers: protectedNums,
+      );
+    }
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final createdRooms = <Room>[];
+    for (int i = 0; i < toCreate.length; i++) {
+      final num = toCreate[i];
+      final room = Room(
+        id: 'room_${num}_${nowMs + i}',
+        roomNumber: num,
+        floor: floor,
+        bedCount: bedCount,
+        type: roomType,
+        status: RoomStatus.empty,
+        nightlyRate: resolvedRate,
+      );
+      _rooms.add(room);
+      createdRooms.add(room);
+    }
+    _sortRooms();
+    await _storageService.saveRooms(_rooms);
+
+    if (!_floors.any((f) => f.floorNumber == floor)) {
+      _floors.add(HotelFloor(
+        floorNumber: floor,
+        label: 'Floor $floor',
+        labelAr: 'الطابق $floor',
+      ));
+      _floors.sort((a, b) => a.floorNumber.compareTo(b.floorNumber));
+      await _storageService.saveFloors(_floors);
+    }
+
+    notifyListeners();
+    return BulkRoomCreationResult(
+      success: true,
+      createdRooms: createdRooms,
+      skippedRoomNumbers: duplicates,
+      protectedRoomNumbers: protectedNums,
+    );
+  }
+
+  // ===================== Centralized Pricing Control =====================
+
+  RoomTypePricing getPricingForType(RoomType type) {
+    final list = roomTypePricingList;
+    return list.firstWhere(
+      (p) => p.roomType == type,
+      orElse: () => RoomTypePricing.defaultList().firstWhere(
+        (p) => p.roomType == type,
+        orElse: () => RoomTypePricing(roomType: type, defaultRate: 100.0),
+      ),
+    );
+  }
+
+  double getDefaultRateForRoomType(RoomType type) {
+    return getPricingForType(type).defaultRate;
+  }
+
+  /// Resolves effective nightly rate for a new reservation/check-in without changing existing historical folios
+  double getEffectiveBookingRate(Room room, {Guest? existingGuest}) {
+    if (existingGuest?.quotedNightlyRate != null && existingGuest!.quotedNightlyRate! > 0) {
+      return existingGuest.quotedNightlyRate!;
+    }
+    final pricing = getPricingForType(room.type);
+    if (pricing.hasOverride) {
+      return pricing.defaultRate;
+    }
+    return room.nightlyRate;
+  }
+
+  RoomTypePricePreview previewRoomTypePriceUpdate(RoomType type) {
+    final matching = _rooms.where((r) => r.type == type).toList();
+    final unbooked = matching.where((r) => r.isEmpty || r.isCleaning).length;
+    final occupied = matching.where((r) => r.isOccupied).length;
+    final reserved = matching.where((r) => r.isReserved).length;
+    return RoomTypePricePreview(
+      roomType: type,
+      unbookedCount: unbooked,
+      protectedOccupiedCount: occupied,
+      protectedReservedCount: reserved,
+      totalCount: matching.length,
+    );
+  }
+
+  /// Update centralized tariff for a room type.
+  /// Applies to future/new bookings by default; updates unbooked rooms' base rates only if opted in.
+  Future<RoomTypePricingUpdateResult> updateRoomTypePricing({
+    required RoomType roomType,
+    required double newRate,
+    int? defaultBedCount,
+    bool applyToUnbookedRooms = false,
+    String? updatedBy,
+  }) async {
+    if (newRate <= 0) {
+      return RoomTypePricingUpdateResult(
+        success: false,
+        errorMessage: 'Nightly rate must be greater than zero',
+        pricing: getPricingForType(roomType),
+      );
+    }
+
+    if (_roomTypePricing.isEmpty) {
+      _roomTypePricing = List<RoomTypePricing>.from(RoomTypePricing.defaultList());
+    }
+
+    final res = await _syncService.sendOperation(
+      method: 'PUT',
+      path: '/api/pricing/room-types/${Uri.encodeComponent(roomType.name)}',
+      body: {
+        'defaultRate': newRate,
+        'defaultBedCount': ?defaultBedCount,
+        'applyToUnbookedRooms': applyToUnbookedRooms,
+        'updatedBy': updatedBy,
+      },
+      type: SyncEventType.pricingUpdated,
+      entityId: roomType.name,
+      payload: {
+        'roomType': roomType.name,
+        'defaultRate': newRate,
+        'applyToUnbookedRooms': applyToUnbookedRooms,
+      },
+    );
+
+    final updatedPricing = getPricingForType(roomType).copyWith(
+      defaultRate: newRate,
+      defaultBedCount: defaultBedCount,
+      hasOverride: true,
+      updatedBy: updatedBy,
+      updatedAt: DateTime.now(),
+    );
+
+    _roomTypePricing = List<RoomTypePricing>.from(_roomTypePricing);
+    final pIdx = _roomTypePricing.indexWhere((p) => p.roomType == roomType);
+    if (pIdx != -1) {
+      _roomTypePricing[pIdx] = updatedPricing;
+    } else {
+      _roomTypePricing.add(updatedPricing);
+    }
+    await _storageService.saveRoomTypePricing(_roomTypePricing);
+
+    int updatedRoomCount = 0;
+    int skippedProtectedCount = 0;
+
+    if (res.sent && res.data is Map<String, dynamic>) {
+      final data = res.data as Map<String, dynamic>;
+      updatedRoomCount = (data['updatedRoomCount'] as num?)?.toInt() ?? 0;
+      skippedProtectedCount = (data['skippedProtectedCount'] as num?)?.toInt() ?? 0;
+      if (data['updatedRooms'] is List) {
+        for (final item in data['updatedRooms'] as List) {
+          final remoteRoom = Room.fromJson(item as Map<String, dynamic>);
+          final rIdx = _rooms.indexWhere((r) => r.roomNumber == remoteRoom.roomNumber);
+          if (rIdx != -1) {
+            _rooms[rIdx] = remoteRoom;
+          }
+        }
+        await _storageService.saveRooms(_rooms);
+      }
+      notifyListeners();
+      return RoomTypePricingUpdateResult(
+        success: true,
+        pricing: data['pricing'] is Map<String, dynamic>
+            ? RoomTypePricing.fromJson(data['pricing'] as Map<String, dynamic>)
+            : updatedPricing,
+        updatedRoomCount: updatedRoomCount,
+        skippedProtectedCount: skippedProtectedCount,
+      );
+    }
+
+    // Offline local update path: never touch occupied/reserved rooms or active/settled folios
+    for (int i = 0; i < _rooms.length; i++) {
+      final room = _rooms[i];
+      if (room.type != roomType) continue;
+      if (room.isOccupied || room.isReserved) {
+        skippedProtectedCount++;
+        continue;
+      }
+      if (applyToUnbookedRooms) {
+        _rooms[i] = room.copyWith(nightlyRate: newRate);
+        updatedRoomCount++;
+      }
+    }
+    if (updatedRoomCount > 0) {
+      await _storageService.saveRooms(_rooms);
+    }
+
+    notifyListeners();
+    return RoomTypePricingUpdateResult(
+      success: true,
+      pricing: updatedPricing,
+      updatedRoomCount: updatedRoomCount,
+      skippedProtectedCount: skippedProtectedCount,
+    );
+  }
+
+  /// Create or update an add-on service / menu catalog item price without altering historical invoices
+  Future<bool> upsertServiceCatalogItem(MenuItemCatalog item) async {
+    if (item.title.trim().isEmpty || item.defaultPrice < 0) return false;
+
+    if (_serviceCatalog.isEmpty) {
+      _serviceCatalog = List<MenuItemCatalog>.from(DefaultHotelMenu.items);
+    }
+
+    final normalized = item.copyWith(
+      id: item.resolvedId,
+      updatedAt: DateTime.now(),
+    );
+
+    _serviceCatalog = List<MenuItemCatalog>.from(_serviceCatalog);
+    final idx = _serviceCatalog.indexWhere((s) => s.resolvedId == normalized.resolvedId);
+    final isNew = idx == -1;
+    if (isNew) {
+      _serviceCatalog.add(normalized);
+    } else {
+      _serviceCatalog[idx] = normalized;
+    }
+    await _storageService.saveServiceCatalog(_serviceCatalog);
+
+    await _syncService.sendOperation(
+      method: isNew ? 'POST' : 'PUT',
+      path: isNew
+          ? '/api/pricing/services'
+          : '/api/pricing/services/${Uri.encodeComponent(normalized.resolvedId)}',
+      body: normalized.toJson(),
+      type: SyncEventType.pricingUpdated,
+      entityId: normalized.resolvedId,
+      payload: normalized.toJson(),
+    );
+
+    notifyListeners();
+    return true;
   }
 
   @override

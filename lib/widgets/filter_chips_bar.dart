@@ -158,7 +158,7 @@ class FilterChipsBar extends StatelessWidget {
                   onTap: () => provider.setFloorFilter(null),
                   context: context,
                 ),
-                for (int f = 1; f <= 4; f++) ...[
+                for (final f in provider.availableFloors) ...[
                   const SizedBox(width: 6),
                   _buildFilterChoice(
                     label: '$f',

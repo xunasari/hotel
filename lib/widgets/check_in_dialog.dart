@@ -378,19 +378,29 @@ class _CheckInDialogState extends State<CheckInDialog> {
                                   overflow: TextOverflow.ellipsis,
                                 ),
                               ),
-                              InkWell(
-                                onTap: () {
-                                  _depositController.text =
-                                      widget.room.nightlyRate.toStringAsFixed(0);
+                              Builder(
+                                builder: (context) {
+                                  final effectiveNightlyRate = context
+                                      .read<HotelProvider>()
+                                      .getEffectiveBookingRate(
+                                        widget.room,
+                                        existingGuest: widget.room.guest,
+                                      );
+                                  return InkWell(
+                                    onTap: () {
+                                      _depositController.text =
+                                          effectiveNightlyRate.toStringAsFixed(0);
+                                    },
+                                    child: Text(
+                                      '${loc.translate('oneNightRate')} (${loc.formatCurrency(effectiveNightlyRate)})',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppTheme.accentGold,
+                                      ),
+                                    ),
+                                  );
                                 },
-                                child: Text(
-                                  '${loc.translate('oneNightRate')} (${loc.formatCurrency(widget.room.nightlyRate)})',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    color: AppTheme.accentGold,
-                                  ),
-                                ),
                               ),
                             ],
                           ),
