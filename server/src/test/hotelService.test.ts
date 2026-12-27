@@ -114,6 +114,12 @@ class MockClient implements DbClientLike {
       return { rows: matches.map((r) => ({ ...r })), rowCount: matches.length } as unknown as QueryResult<R>;
     }
 
+    if (upper.startsWith('SELECT') && upper.includes('FROM ROOMS WHERE STATUS =')) {
+      const targetStatus = String(params?.[0] ?? 'occupied');
+      const matches = [this.roomRow, ...this.extraRooms].filter((r) => r.status === targetStatus);
+      return { rows: matches.map((r) => ({ ...r })), rowCount: matches.length } as unknown as QueryResult<R>;
+    }
+
     if (upper.includes('FROM ROOMS WHERE ROOM_NUMBER')) {
       const targetNum = params ? String(params[0]) : '';
       const found =
@@ -265,11 +271,22 @@ class MockClient implements DbClientLike {
         f.actual_checkout_date = params?.[2];
         f.closed_at = params?.[2];
         f.transactions_json = params?.[7] ? JSON.parse(String(params[7])) : f.transactions_json;
+      } else if (this.folioRows.length > 0 && upper.includes('SET TRANSACTIONS_JSON = $1')) {
+        const f = this.folioRows[0];
+        f.transactions_json = params?.[0] ? JSON.parse(String(params[0])) : f.transactions_json;
+        f.total_services_charge = params?.[2];
+        f.tax_amount = params?.[6];
+        f.service_charge_amount = params?.[7];
+        if (params?.[8]) f.paid_status = params[8];
       }
       return { rows: [], rowCount: 1 } as unknown as QueryResult<R>;
     }
 
     if (upper.startsWith('UPDATE ROOMS')) {
+      if (upper.includes('SET ORDERS_JSON = $1')) {
+        this.roomRow.orders_json = params?.[0] ? JSON.parse(String(params[0])) : [];
+        return { rows: [{ ...this.roomRow }], rowCount: 1 } as unknown as QueryResult<R>;
+      }
       if (upper.includes('SET NIGHTLY_RATE = $1')) {
         const rate = Number(params?.[0]);
         const pgType = String(params?.[1]);
@@ -692,4 +709,86 @@ test('centralized room type pricing updates future bookings by default and updat
     isActive: true,
   });
   assert.equal(savedService.defaultPrice, 40);
+});
+
+test('POS bridge lists active occupied rooms and applies idempotent room charges via FOR UPDATE transaction', async () => {
+  const pool = new MockPool({
+    client_id: 'room_104',
+    room_number: '104',
+    floor: 1,
+    bed_count: 2,
+    room_type: 'double_room',
+    nightly_rate: 110,
+    status: 'occupied',
+    guest_json: {
+      name: 'Abbas Al-Kadhimi',
+      phone: '+964 780 111 2222',
+      checkInDate: new Date().toISOString(),
+      adultCount: 2,
+    },
+    orders_json: [],
+  });
+  pool.client.folioRows.push({
+    folio_id: 'folio_uuid_104',
+    client_id: 'fol_104_1',
+    room_number: '104',
+    guest_name: 'Abbas Al-Kadhimi',
+    check_in_date: new Date().toISOString(),
+    nightly_rate: 110,
+    season: 'standard',
+    total_stay_charge: 110,
+    total_services_charge: 0,
+    discount_amount: 0,
+    discount_percentage: 0,
+    extra_charge_percentage: 0,
+    campaign_discount_amount: 0,
+    campaign_surcharge_amount: 0,
+    tax_rate: 0.05,
+    service_charge_rate: 0.05,
+    tax_amount: 5.5,
+    service_charge_amount: 5.5,
+    paid_amount: 0,
+    is_settled: false,
+    invoice_number: 'INV-104-1',
+    transactions_json: [],
+    created_at: new Date().toISOString(),
+  });
+
+  const events: Array<{ type: string; entityId?: string }> = [];
+  const broadcaster: Broadcaster = {
+    broadcast(type, _payload, options) {
+      events.push({ type, entityId: options?.entityId });
+    },
+  };
+  const service = new HotelService(pool, broadcaster);
+
+  const activeRooms = await service.getRoomsForPosBridge('occupied');
+  assert.equal(activeRooms.length, 1);
+  assert.equal(activeRooms[0].roomNumber, '104');
+  assert.equal(activeRooms[0].guestName, 'Abbas Al-Kadhimi');
+
+  const firstCharge = await service.applyPosRoomCharge(
+    '104',
+    {
+      chargeRef: 'ord_pos_777',
+      orderId: '777',
+      tableNumber: 5,
+      totalAmount: 45,
+      branchCode: 'karbala-hotel',
+    },
+    'pos-karbala-hotel'
+  );
+  assert.equal(firstCharge.alreadyCharged, false);
+  assert.equal(firstCharge.folio.transactions.length, 1);
+  assert.equal(firstCharge.folio.transactions[0].amount, 45);
+  assert.deepEqual(events.map((e) => e.type), ['room_updated', 'folio_updated']);
+
+  // Duplicate retry with same chargeRef -> idempotent, zero duplicate transactions or broadcasts
+  const repeatCharge = await service.applyPosRoomCharge('104', {
+    chargeRef: 'ord_pos_777',
+    totalAmount: 45,
+  });
+  assert.equal(repeatCharge.alreadyCharged, true);
+  assert.equal(repeatCharge.folio.transactions.length, 1);
+  assert.equal(events.length, 2);
 });

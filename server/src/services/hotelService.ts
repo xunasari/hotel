@@ -1645,7 +1645,232 @@ export class HotelService {
       updatedFolio = synced;
     }
 
-    return { room: updatedRoom, folio: updatedFolio };
+      return { room: updatedRoom, folio: updatedFolio };
+  }
+
+  // =========================================================================
+  // POS BRIDGE (IN-HOTEL RESTAURANT ROOM LOOKUP & IDEMPOTENT FOLIO CHARGE)
+  // =========================================================================
+  async getRoomsForPosBridge(statusFilter = 'occupied'): Promise<
+    Array<{
+      roomNumber: string;
+      floor: number;
+      bedCount: number;
+      roomType: string;
+      status: string;
+      nightlyRate: number;
+      guestName: string | null;
+      guestPhone: string | null;
+    }>
+  > {
+    const normalized = statusFilter.trim().toLowerCase();
+    const res =
+      normalized === 'all'
+        ? await this.pool.query(
+            `SELECT * FROM rooms ORDER BY (NULLIF(regexp_replace(room_number, '[^0-9]', '', 'g'), '')::int), room_number`
+          )
+        : await this.pool.query(
+            `SELECT * FROM rooms WHERE status = $1::room_status_type ORDER BY (NULLIF(regexp_replace(room_number, '[^0-9]', '', 'g'), '')::int), room_number`,
+            [toPgRoomStatus(normalized)]
+          );
+
+    return res.rows.map((r) => {
+      const mapped = this.mapRoomRow(r);
+      return {
+        roomNumber: mapped.roomNumber,
+        floor: mapped.floor,
+        bedCount: mapped.bedCount,
+        roomType: mapped.type,
+        status: mapped.status,
+        nightlyRate: mapped.nightlyRate,
+        guestName: mapped.guest?.name ?? null,
+        guestPhone: mapped.guest?.phone ?? null,
+      };
+    });
+  }
+
+  async applyPosRoomCharge(
+    roomNumber: string,
+    params: {
+      chargeRef: string;
+      orderId?: string | null;
+      tableNumber?: number | null;
+      totalAmount: number;
+      title?: string | null;
+      titleAr?: string | null;
+      notes?: string | null;
+      branchCode?: string | null;
+    },
+    originTerminalId?: string
+  ): Promise<{
+    alreadyCharged: boolean;
+    room: RoomDto;
+    folio: FolioDto;
+  }> {
+    const cleanRoomNumber = roomNumber.trim();
+    const chargeRef = params.chargeRef?.trim();
+    const totalAmount = Number(params.totalAmount);
+
+    if (!cleanRoomNumber) {
+      throw new ValidationError('roomNumber is required');
+    }
+    if (!chargeRef) {
+      throw new ValidationError('chargeRef is required for idempotent room charging');
+    }
+    if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+      throw new ValidationError('totalAmount must be greater than zero');
+    }
+
+    const txId = `tx_pos_${chargeRef}`;
+    const orderItemId = `pos_${chargeRef}`;
+
+    const result = await withTransaction(this.pool, async (client) => {
+      const roomRes = await client.query(
+        `SELECT * FROM rooms WHERE room_number = $1 FOR UPDATE`,
+        [cleanRoomNumber]
+      );
+      if (roomRes.rows.length === 0) {
+        throw new NotFoundError(`Room ${cleanRoomNumber} not found`);
+      }
+
+      const roomRow = roomRes.rows[0];
+      if (roomRow.status !== 'occupied') {
+        throw new ConflictError(
+          `Room ${cleanRoomNumber} is currently ${toDartRoomStatus(roomRow.status)} and cannot accept POS room charges.`
+        );
+      }
+
+      const folioRes = await client.query(
+        `SELECT * FROM folios WHERE room_number = $1 AND is_settled = FALSE FOR UPDATE`,
+        [cleanRoomNumber]
+      );
+      if (folioRes.rows.length === 0) {
+        throw new ConflictError(
+          `No active unsettled folio found for Room ${cleanRoomNumber}.`
+        );
+      }
+
+      const existingRoom = this.mapRoomRow(roomRow);
+      const existingFolio = this.mapFolioRow(folioRes.rows[0]);
+
+      // Idempotency guard: if chargeRef was already posted, return existing state cleanly
+      if (
+        existingFolio.transactions.some((t) => t.id === txId) ||
+        existingRoom.orders.some((o) => o.id === orderItemId)
+      ) {
+        return {
+          alreadyCharged: true,
+          room: existingRoom,
+          folio: existingFolio,
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const tableSuffix = params.tableNumber ? ` (Table ${params.tableNumber})` : '';
+      const tableSuffixAr = params.tableNumber ? ` (طاولة ${params.tableNumber})` : '';
+      const title =
+        params.title?.trim() || `Hotel Restaurant Charge${tableSuffix}`;
+      const titleAr =
+        params.titleAr?.trim() || `فاتورة مطعم الفندق${tableSuffixAr}`;
+
+      const posOrderItem: OrderItemDto = {
+        id: orderItemId,
+        title,
+        titleAr,
+        category: 'food',
+        unitPrice: totalAmount,
+        quantity: 1,
+        timestamp: nowIso,
+        notes: params.notes ?? `POS Charge Ref: ${chargeRef}`,
+      };
+
+      const nextOrders = [...existingRoom.orders, posOrderItem];
+      const updatedRoomRes = await client.query(
+        `UPDATE rooms SET orders_json = $1::jsonb, updated_at = NOW() WHERE room_number = $2 RETURNING *`,
+        [JSON.stringify(nextOrders), cleanRoomNumber]
+      );
+      const updatedRoom = this.mapRoomRow(updatedRoomRes.rows[0]);
+
+      const newTx: FolioTransactionDto = {
+        id: txId,
+        folioId: existingFolio.id,
+        title,
+        titleAr,
+        category: 'foodBeverage',
+        amount: totalAmount,
+        timestamp: nowIso,
+        notes: params.notes ?? `POS Order ${params.orderId ?? chargeRef}`,
+      };
+
+      const campaigns = await this.getCampaignsWithClient(client);
+      const syncedFolio = applyCampaignsToFolioDto(
+        {
+          ...existingFolio,
+          transactions: [...existingFolio.transactions, newTx],
+        },
+        campaigns
+      );
+      const totals = computeFolioTotals(syncedFolio);
+      const nextPaidStatus =
+        syncedFolio.paidAmount <= 0
+          ? 'unpaid'
+          : totals.balanceDue <= 0.01
+            ? 'paid'
+            : 'partially_paid';
+
+      await client.query(
+        `UPDATE folios
+         SET transactions_json = $1::jsonb,
+             total_stay_charge = $2,
+             total_services_charge = $3,
+             campaign_discount_amount = $4,
+             campaign_surcharge_amount = $5,
+             applied_campaign_title = $6,
+             tax_amount = $7,
+             service_charge_amount = $8,
+             paid_status = $9::payment_status_type
+         WHERE folio_id = $10`,
+        [
+          JSON.stringify(syncedFolio.transactions),
+          totals.stayTotal,
+          totals.servicesTotal,
+          syncedFolio.campaignDiscountAmount,
+          syncedFolio.campaignSurchargeAmount,
+          syncedFolio.appliedCampaignTitle,
+          totals.taxAmount,
+          totals.serviceChargeAmount,
+          nextPaidStatus,
+          folioRes.rows[0].folio_id,
+        ]
+      );
+
+      await this.logSyncAudit(client, 'folios', syncedFolio.id, 'UPDATE', {
+        action: 'pos_room_charge',
+        chargeRef,
+        roomNumber: cleanRoomNumber,
+        amount: totalAmount,
+        branchCode: params.branchCode ?? null,
+      });
+
+      return {
+        alreadyCharged: false,
+        room: updatedRoom,
+        folio: syncedFolio,
+      };
+    });
+
+    if (!result.alreadyCharged) {
+      this.broadcaster?.broadcast('room_updated', result.room, {
+        entityId: result.room.roomNumber,
+        originTerminalId,
+      });
+      this.broadcaster?.broadcast('folio_updated', result.folio, {
+        entityId: result.folio.roomNumber,
+        originTerminalId,
+      });
+    }
+
+    return result;
   }
 
   async updateRoomOrderQuantity(

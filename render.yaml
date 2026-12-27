@@ -21,3 +21,5 @@ services:
         value: "15"
       - key: DATABASE_URL
         sync: false
+      - key: HOTEL_SERVICE_TOKEN
+        sync: false

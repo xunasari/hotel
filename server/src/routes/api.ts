@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { NextFunction, Request, Response, Router } from 'express';
 import { HotelService } from '../services/hotelService';
 import { ConflictError, NotFoundError, ValidationError } from '../types';
@@ -13,6 +14,41 @@ const asyncHandler =
 function getOriginTerminal(req: Request): string | undefined {
   const raw = req.header('x-terminal-id');
   return raw?.trim() || undefined;
+}
+
+function requireHotelServiceToken(req: Request, res: Response, next: NextFunction): void {
+  const expected = process.env.HOTEL_SERVICE_TOKEN?.trim();
+  if (!expected) {
+    res.status(503).json({
+      error: 'Hotel POS bridge is not configured on this server (HOTEL_SERVICE_TOKEN missing).',
+      code: 'SERVICE_UNAVAILABLE',
+    });
+    return;
+  }
+
+  const headerToken = req.header('x-hotel-service-token')?.trim();
+  const authHeader = req.header('authorization')?.trim();
+  const bearerToken =
+    authHeader && authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : undefined;
+  const provided = headerToken || bearerToken || '';
+
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (
+    expectedBuf.length === 0 ||
+    expectedBuf.length !== providedBuf.length ||
+    !crypto.timingSafeEqual(expectedBuf, providedBuf)
+  ) {
+    res.status(401).json({
+      error: 'Invalid or missing hotel service token',
+      code: 'UNAUTHORIZED',
+    });
+    return;
+  }
+
+  next();
 }
 
 export function createApiRouter(hotelService: HotelService): Router {
@@ -136,6 +172,30 @@ export function createApiRouter(hotelService: HotelService): Router {
         getOriginTerminal(req)
       );
       res.json(saved);
+    })
+  );
+
+  // POS Bridge Endpoints (Protected by HOTEL_SERVICE_TOKEN)
+  router.get(
+    '/pos/rooms',
+    requireHotelServiceToken,
+    asyncHandler(async (req, res) => {
+      const status = typeof req.query.status === 'string' ? req.query.status : 'occupied';
+      const rooms = await hotelService.getRoomsForPosBridge(status);
+      res.json({ rooms });
+    })
+  );
+
+  router.post(
+    '/rooms/:roomNumber/pos-charge',
+    requireHotelServiceToken,
+    asyncHandler(async (req, res) => {
+      const result = await hotelService.applyPosRoomCharge(
+        String(req.params.roomNumber),
+        req.body ?? {},
+        getOriginTerminal(req)
+      );
+      res.json(result);
     })
   );
 
